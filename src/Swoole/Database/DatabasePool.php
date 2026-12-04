@@ -176,6 +176,10 @@ class DatabasePool
             throw $e;
         }
 
+        if (is_object($connection) && method_exists($connection, 'clearUncachedStatementsFlag')) {
+            $connection->clearUncachedStatementsFlag();
+        }
+
         return $connection;
     }
 

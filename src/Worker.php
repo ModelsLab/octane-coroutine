@@ -155,7 +155,7 @@ class Worker implements WorkerContract
                         error_log('⚠️ Failed to detach coroutine DB connections: '.$detachException->getMessage());
                     }
 
-                    $dbManager = $sandbox->bound('db') ? $sandbox->make('db') : null;
+                    $dbManager = $sandbox->resolved('db') ? $sandbox->make('db') : null;
 
                     if ($sandbox->bound(LivewireCoroutineMutex::class)) {
                         $sandbox->make(LivewireCoroutineMutex::class)->releaseAllForCurrentCoroutine();
@@ -169,10 +169,16 @@ class Worker implements WorkerContract
                     $redisConnections = $this->detachCoroutineRedisConnections();
                 }
 
+                $shouldForgetViewEngines = ! $inCoroutine
+                    || ($scope instanceof RequestScope && ($scope->has('view') || $scope->has(\Illuminate\Contracts\View\Factory::class)));
+
                 $sandbox->flush();
 
-                $this->app->make('view.engine.resolver')->forget('blade');
-                $this->app->make('view.engine.resolver')->forget('php');
+                if ($shouldForgetViewEngines && $this->app->resolved('view.engine.resolver')) {
+                    $viewEngineResolver = $this->app->make('view.engine.resolver');
+                    $viewEngineResolver->forget('blade');
+                    $viewEngineResolver->forget('php');
+                }
 
                 if ($inCoroutine) {
                     // Destructors triggered by flush() may have borrowed fresh
@@ -197,7 +203,10 @@ class Worker implements WorkerContract
                 // connections below are released.
                 unset($gateway, $sandbox, $scope, $context, $request, $response, $octaneResponse, $output, $e);
 
-                if ($inCoroutine && $pooledConnections !== [] && gc_status()['roots'] > 0) {
+                if ($inCoroutine
+                    && $pooledConnections !== []
+                    && $this->requiresCycleCollectionBeforeRelease($pooledConnections)
+                    && gc_status()['roots'] > 0) {
                     gc_collect_cycles();
                 }
             } finally {
@@ -318,6 +327,32 @@ class Worker implements WorkerContract
         }
 
         return $detached;
+    }
+
+    /**
+     * Determine whether any detached pooled connection could still have an
+     * uncached PDOStatement trapped in userland cycle garbage.
+     *
+     * Connections that track uncached statements (MySqlStringBindingConnection)
+     * return false when every query stayed inside their internal statement cache,
+     * letting PHP's native Zend GC run on its normal root-buffer threshold
+     * instead of paying a stop-the-world cycle scan on every request. Connections
+     * that do not report statement tracking keep the conservative GC-before-release
+     * behavior.
+     *
+     * @param  array<int, array{0: \Laravel\Octane\Swoole\Database\DatabasePool, 1: mixed}>  $pooledConnections
+     */
+    protected function requiresCycleCollectionBeforeRelease(array $pooledConnections): bool
+    {
+        foreach ($pooledConnections as [, $connection]) {
+            if (! is_object($connection)
+                || ! method_exists($connection, 'mayHaveUncachedStatements')
+                || $connection->mayHaveUncachedStatements()) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**

@@ -16,21 +16,23 @@ class DatabaseManager extends BaseDatabaseManager
         $this->syncApplication();
         $name = $name ?: $this->getDefaultConnection();
 
+        $context = \Swoole\Coroutine::getContext();
+
         // If we are NOT in a coroutine, fallback to parent behavior (standard singleton connection)
-        if (!Context::inCoroutine()) {
+        if ($context === null) {
             return parent::connection($name);
+        }
+
+        // Fast path: reuse the coroutine's already-borrowed pooled connection
+        // without re-reading and parsing database.connections config on every query.
+        $contextKey = "db.connection.{$name}";
+
+        if (isset($context[$contextKey])) {
+            return $context[$contextKey];
         }
 
         if (! $this->shouldPoolConnection($name)) {
             return parent::connection($name);
-        }
-
-        // Check if we already have a connection for this coroutine
-        $contextKey = "db.connection.{$name}";
-        $connection = Context::get($contextKey);
-
-        if ($connection) {
-            return $connection;
         }
 
         // Get from pool - returns a Laravel Connection directly
@@ -38,8 +40,8 @@ class DatabaseManager extends BaseDatabaseManager
         $connection = $pool->get();
 
         // Store connection in context
-        Context::set($contextKey, $connection);
-        Context::set("{$contextKey}.pool", $pool);
+        $context[$contextKey] = $connection;
+        $context["{$contextKey}.pool"] = $pool;
 
         $this->armCoroutineExitRelease();
 
@@ -89,11 +91,13 @@ class DatabaseManager extends BaseDatabaseManager
                 // path), there is nothing to protect - and the root buffer
                 // is process-global, so the old unconditional check made
                 // this a full cycle-collection on every DB request.
-                if (! $this->contextHoldsPooledConnections()) {
+                $heldConnections = $this->contextPooledConnections();
+
+                if ($heldConnections === []) {
                     return;
                 }
 
-                if (gc_status()['roots'] > 0) {
+                if ($this->requiresCycleCollectionBeforeRelease($heldConnections) && gc_status()['roots'] > 0) {
                     gc_collect_cycles();
                 }
 
@@ -109,8 +113,42 @@ class DatabaseManager extends BaseDatabaseManager
      */
     protected function contextHoldsPooledConnections(): bool
     {
+        return $this->contextPooledConnections() !== [];
+    }
+
+    /**
+     * Return the pool-borrowed connections currently held in this coroutine's context.
+     *
+     * @return array<int, mixed>
+     */
+    protected function contextPooledConnections(): array
+    {
+        $connections = [];
+
         foreach (Context::all() as $key => $value) {
-            if (str_ends_with($key, '.pool')) {
+            if (! is_string($key) || ! str_ends_with($key, '.pool')) {
+                continue;
+            }
+
+            $connectionKey = substr($key, 0, -strlen('.pool'));
+            $connections[] = Context::get($connectionKey);
+        }
+
+        return $connections;
+    }
+
+    /**
+     * Determine whether any held pooled connection could still have an uncached
+     * PDOStatement trapped in userland cycle garbage.
+     *
+     * @param  array<int, mixed>  $connections
+     */
+    protected function requiresCycleCollectionBeforeRelease(array $connections): bool
+    {
+        foreach ($connections as $connection) {
+            if (! is_object($connection)
+                || ! method_exists($connection, 'mayHaveUncachedStatements')
+                || $connection->mayHaveUncachedStatements()) {
                 return true;
             }
         }
@@ -244,6 +282,10 @@ class DatabaseManager extends BaseDatabaseManager
 
     public function pruneIdleConnections(): int
     {
+        if ($this->pools === []) {
+            return 0;
+        }
+
         $closed = 0;
 
         foreach ($this->pools as $pool) {

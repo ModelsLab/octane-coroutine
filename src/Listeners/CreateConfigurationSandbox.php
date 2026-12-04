@@ -2,6 +2,8 @@
 
 namespace Laravel\Octane\Listeners;
 
+use Laravel\Octane\Swoole\Coroutine\RequestScope;
+
 class CreateConfigurationSandbox
 {
     /**
@@ -11,6 +13,10 @@ class CreateConfigurationSandbox
      */
     public function handle($event): void
     {
+        if (RequestScope::hasUnresolvedScopedBinding($event->sandbox, 'config')) {
+            return;
+        }
+
         $event->sandbox->instance('config', clone $event->sandbox['config']);
     }
 }

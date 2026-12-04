@@ -74,8 +74,10 @@ class CoroutineApplication extends Application
     protected function getCurrentApp()
     {
         // If we are in a coroutine, try to get the context-specific app
-        if (Coroutine::getCid() > 0) {
-            $app = Context::get('octane.app');
+        $context = Coroutine::getContext();
+
+        if ($context !== null) {
+            $app = $context['octane.app'] ?? null;
 
             if ($app && $app !== $this) {
                 return $app;
@@ -158,30 +160,46 @@ class CoroutineApplication extends Application
      */
     public function make($abstract, array $parameters = [])
     {
-        if ($this->resolvesToProxy($abstract)) {
+        $normalized = is_string($abstract) && isset($this->baseApp->aliases[$abstract])
+            ? $this->baseApp->getAlias($abstract)
+            : $abstract;
+
+        if ($normalized === 'app') {
             return $this;
         }
 
-        $scope = $this->getRequestScope();
+        $context = Coroutine::getContext();
+        $scope = $context !== null
+            ? ($context['octane.request_scope'] ?? null)
+            : Context::get('octane.request_scope');
 
-        if ($scope instanceof RequestScope && is_string($abstract = $this->normalizeAbstract($abstract))) {
-            if ($scope->has($abstract)) {
-                return $scope->get($abstract);
+        if ($scope instanceof RequestScope && is_string($normalized)) {
+            if ($scope->has($normalized)) {
+                return $scope->get($normalized);
             }
 
-            $resolved = $scope->resolve($abstract, $this);
+            $resolved = $scope->resolve($normalized, $this);
 
-            if ($scope->has($abstract)) {
+            if ($resolved !== null || ($normalized === 'request' && $scope->has($normalized))) {
                 return $resolved;
             }
 
-            if ($scope->hasBinding($abstract)) {
-                return $scope->resolveBinding($abstract, $this, $parameters);
+            if ($scope->hasBinding($normalized)) {
+                return $scope->resolveBinding($normalized, $this, $parameters);
             }
 
-            if ($this->shouldBuildInCoroutineScope($abstract)) {
-                return $this->buildScopedConcrete($abstract, $parameters);
+            if ($parameters === []
+                && empty($this->buildStack)
+                && isset($this->baseApp->instances[$normalized])
+                && ($context === null || ! isset($context['octane.app']) || $context['octane.app'] === $this)) {
+                return $this->baseApp->instances[$normalized];
             }
+
+            if ($this->shouldBuildInCoroutineScope($normalized)) {
+                return $this->buildScopedConcrete($normalized, $parameters);
+            }
+
+            $abstract = $normalized;
         }
 
         // Honour contextual bindings while this proxy is mid-build.
@@ -209,7 +227,15 @@ class CoroutineApplication extends Application
             }
         }
 
-        return $this->getCurrentApp()->make($abstract, $parameters);
+        if ($context !== null) {
+            $contextApp = $context['octane.app'] ?? null;
+
+            if ($contextApp && $contextApp !== $this) {
+                return $contextApp->make($abstract, $parameters);
+            }
+        }
+
+        return $this->baseApp->make($abstract, $parameters);
     }
 
     /**
@@ -263,11 +289,7 @@ class CoroutineApplication extends Application
             return null;
         }
 
-        $baseContextual = (function () {
-            return $this->contextual;
-        })->call($this->baseApp);
-
-        return $baseContextual[$concrete][$abstract] ?? null;
+        return $this->baseApp->contextual[$concrete][$abstract] ?? null;
     }
 
     /**
@@ -278,7 +300,7 @@ class CoroutineApplication extends Application
      */
     protected function shouldBuildInCoroutineScope(string $abstract): bool
     {
-        return class_exists($abstract) && ! $this->baseApp->bound($abstract);
+        return ! $this->baseApp->bound($abstract) && class_exists($abstract);
     }
 
     /**
@@ -289,17 +311,34 @@ class CoroutineApplication extends Application
      */
     public function bound($abstract)
     {
-        $scope = $this->getRequestScope();
+        $normalized = is_string($abstract) && isset($this->baseApp->aliases[$abstract])
+            ? $this->baseApp->getAlias($abstract)
+            : $abstract;
 
-        if ($this->resolvesToProxy($abstract)
-            || $this->hasScopedInstance($abstract)
-            || ($scope instanceof RequestScope
-                && is_string($abstract = $this->normalizeAbstract($abstract))
-                && $scope->hasBinding($abstract))) {
+        if ($normalized === 'app') {
             return true;
         }
 
-        return $this->getCurrentApp()->bound($abstract);
+        $context = Coroutine::getContext();
+        $scope = $context !== null
+            ? ($context['octane.request_scope'] ?? null)
+            : Context::get('octane.request_scope');
+
+        if ($scope instanceof RequestScope
+            && is_string($normalized)
+            && ($scope->has($normalized) || $scope->hasBinding($normalized))) {
+            return true;
+        }
+
+        if ($context !== null) {
+            $contextApp = $context['octane.app'] ?? null;
+
+            if ($contextApp && $contextApp !== $this) {
+                return $contextApp->bound($normalized);
+            }
+        }
+
+        return $this->baseApp->bound($normalized);
     }
 
     /**
@@ -310,17 +349,34 @@ class CoroutineApplication extends Application
      */
     public function resolved($abstract)
     {
-        $scope = $this->getRequestScope();
+        $normalized = is_string($abstract) && isset($this->baseApp->aliases[$abstract])
+            ? $this->baseApp->getAlias($abstract)
+            : $abstract;
 
-        if ($this->resolvesToProxy($abstract)
-            || $this->hasScopedInstance($abstract)
-            || ($scope instanceof RequestScope
-                && is_string($abstract = $this->normalizeAbstract($abstract))
-                && $scope->resolvedBinding($abstract))) {
+        if ($normalized === 'app') {
             return true;
         }
 
-        return $this->getCurrentApp()->resolved($abstract);
+        $context = Coroutine::getContext();
+        $scope = $context !== null
+            ? ($context['octane.request_scope'] ?? null)
+            : Context::get('octane.request_scope');
+
+        if ($scope instanceof RequestScope
+            && is_string($normalized)
+            && ($scope->has($normalized) || $scope->resolvedBinding($normalized))) {
+            return true;
+        }
+
+        if ($context !== null) {
+            $contextApp = $context['octane.app'] ?? null;
+
+            if ($contextApp && $contextApp !== $this) {
+                return $contextApp->resolved($normalized);
+            }
+        }
+
+        return $this->baseApp->resolved($normalized);
     }
 
     /**

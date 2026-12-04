@@ -2,6 +2,9 @@
 
 namespace Laravel\Octane\Listeners;
 
+use Illuminate\Contracts\View\Factory as ViewFactoryContract;
+use Laravel\Octane\Swoole\Coroutine\RequestScope;
+
 class GiveNewApplicationInstanceToViewFactory
 {
     /**
@@ -11,6 +14,10 @@ class GiveNewApplicationInstanceToViewFactory
      */
     public function handle($event): void
     {
+        if (RequestScope::hasUnresolvedScopedBinding($event->sandbox, 'view', ViewFactoryContract::class)) {
+            return;
+        }
+
         if (! $event->sandbox->resolved('view')) {
             return;
         }

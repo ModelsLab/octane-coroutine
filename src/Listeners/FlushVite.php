@@ -3,6 +3,7 @@
 namespace Laravel\Octane\Listeners;
 
 use Illuminate\Foundation\Vite;
+use Laravel\Octane\Swoole\Coroutine\RequestScope;
 
 class FlushVite
 {
@@ -14,6 +15,10 @@ class FlushVite
      */
     public function handle($event)
     {
+        if (RequestScope::hasUnresolvedScopedBinding($event->sandbox, Vite::class)) {
+            return;
+        }
+
         if (! $event->sandbox->resolved(Vite::class)) {
             return;
         }

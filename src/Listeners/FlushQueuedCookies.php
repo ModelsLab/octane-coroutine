@@ -2,6 +2,8 @@
 
 namespace Laravel\Octane\Listeners;
 
+use Laravel\Octane\Swoole\Coroutine\RequestScope;
+
 class FlushQueuedCookies
 {
     /**
@@ -11,6 +13,10 @@ class FlushQueuedCookies
      */
     public function handle($event): void
     {
+        if (RequestScope::hasUnresolvedScopedBinding($event->sandbox, 'cookie')) {
+            return;
+        }
+
         if (! $event->sandbox->resolved('cookie')) {
             return;
         }
