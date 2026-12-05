@@ -3,17 +3,19 @@
 namespace Tests\Unit;
 
 use Closure;
-use LogicException;
+use Illuminate\Cache\RedisStore;
 use Illuminate\Config\Repository as ConfigRepository;
 use Illuminate\Foundation\Application;
 use Illuminate\Redis\Connections\Connection;
 use Laravel\Octane\Swoole\Coroutine\Context;
 use Laravel\Octane\Swoole\Redis\CoroutineRedisManager;
 use Laravel\Octane\Swoole\Redis\PooledPhpRedisConnection;
+use LogicException;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use Redis;
 use RedisException;
+use RuntimeException;
 use Swoole\Coroutine;
 use Swoole\Coroutine\Channel;
 
@@ -266,6 +268,294 @@ class RedisConnectionPoolTest extends TestCase
 
         $this->assertSame($connection, $manager->connection());
         $this->assertNotInstanceOf(PooledPhpRedisConnection::class, $connection);
+    }
+
+    public function test_php_redis_lock_releases_after_mid_request_release_connections(): void
+    {
+        $manager = $this->manager();
+        $store = new RedisStore($manager, 'pooltest:', 'default');
+        $result = null;
+        $reacquiredSameLock = false;
+        $cachedValue = null;
+
+        Coroutine\run(function () use ($manager, $store, &$result, &$reacquiredSameLock, &$cachedValue) {
+            $lockKey = 'lock-mid-release-'.uniqid('', true);
+            $cacheKey = 'value-mid-release-'.uniqid('', true);
+
+            $result = $store->lock($lockKey, 30)->block(5, function () use ($manager, $store, $cacheKey) {
+                $this->assertSame(1, $manager->releaseConnections());
+
+                // Simulates work caching its output before Lock::block()'s finally calls release().
+                $store->put($cacheKey, 'reviewed', 60);
+
+                return 'ok';
+            });
+
+            $cachedValue = $store->get($cacheKey);
+
+            // Confirm the lock was actually deleted in Redis rather than stuck until TTL.
+            $secondLock = $store->lock($lockKey, 30);
+            $reacquiredSameLock = $secondLock->get();
+            $secondLock->release();
+
+            $store->forget($cacheKey);
+            $detached = $manager->detachConnections();
+            Context::clear();
+            $manager->releaseDetachedConnections($detached);
+        });
+
+        $this->assertSame('ok', $result);
+        $this->assertSame('reviewed', $cachedValue);
+        $this->assertTrue($reacquiredSameLock);
+    }
+
+    public function test_php_redis_lock_releases_when_callback_throws_after_mid_request_release(): void
+    {
+        $manager = $this->manager();
+        $store = new RedisStore($manager, 'pooltest:', 'default');
+        $caught = null;
+        $reacquiredSameLock = false;
+
+        Coroutine\run(function () use ($manager, $store, &$caught, &$reacquiredSameLock) {
+            $lockKey = 'lock-throw-'.uniqid('', true);
+
+            try {
+                $store->lock($lockKey, 30)->block(5, function () use ($manager) {
+                    $manager->releaseConnections();
+
+                    throw new RuntimeException('upstream failed');
+                });
+            } catch (RuntimeException $e) {
+                $caught = $e;
+            }
+
+            $secondLock = $store->lock($lockKey, 30);
+            $reacquiredSameLock = $secondLock->get();
+            $secondLock->release();
+
+            $detached = $manager->detachConnections();
+            Context::clear();
+            $manager->releaseDetachedConnections($detached);
+        });
+
+        $this->assertInstanceOf(RuntimeException::class, $caught);
+        $this->assertSame('upstream failed', $caught->getMessage());
+        $this->assertTrue($reacquiredSameLock);
+    }
+
+    public function test_mid_request_release_is_safe_when_another_coroutine_borrows_the_released_socket(): void
+    {
+        $manager = $this->manager();
+        $store = new RedisStore($manager, 'pooltest:', 'default');
+        $socketA1 = null;
+        $socketA2 = null;
+        $socketB = null;
+        $lockReleased = false;
+        $blpopDone = false;
+
+        Coroutine\run(function () use ($manager, $store, &$socketA1, &$socketA2, &$socketB, &$lockReleased, &$blpopDone) {
+            $aReleased = new Channel(1);
+            $bBusy = new Channel(1);
+            $done = new Channel(2);
+
+            Coroutine::create(function () use ($manager, $store, $aReleased, $bBusy, $done, &$socketA1, &$socketA2, &$lockReleased) {
+                $lockKey = 'lock-concurrent-'.uniqid('', true);
+                $lock = $store->lock($lockKey, 30);
+                $this->assertTrue($lock->get());
+
+                $socketA1 = $this->clientId($manager->connection());
+                $manager->releaseConnections();
+                $aReleased->push(true);
+
+                // Wait until coroutine B has borrowed S1 and is actively blocked on it.
+                $bBusy->pop();
+
+                // Releasing the lock must open/borrow a fresh socket S2, never touching S1.
+                $lockReleased = $lock->release();
+                $socketA2 = $this->clientId($manager->connection());
+
+                $detached = $manager->detachConnections();
+                Context::clear();
+                $manager->releaseDetachedConnections($detached);
+                $done->push(true);
+            });
+
+            Coroutine::create(function () use ($manager, $aReleased, $bBusy, $done, &$socketB, &$blpopDone) {
+                $aReleased->pop();
+
+                $conn = $manager->connection();
+                $socketB = $this->clientId($conn);
+
+                $bBusy->push(true);
+
+                // Park on the borrowed socket while coroutine A releases its lock.
+                $conn->blpop(['pooltest:empty-'.uniqid('', true)], 1);
+                $blpopDone = true;
+
+                $detached = $manager->detachConnections();
+                Context::clear();
+                $manager->releaseDetachedConnections($detached);
+                $done->push(true);
+            });
+
+            $done->pop();
+            $done->pop();
+        });
+
+        $this->assertSame($socketA1, $socketB, 'Coroutine B should reuse the socket coroutine A released.');
+        $this->assertNotSame($socketB, $socketA2, 'Coroutine A must not touch the socket now owned by coroutine B.');
+        $this->assertTrue($lockReleased);
+        $this->assertTrue($blpopDone);
+    }
+
+    public function test_mid_request_release_reacquires_even_when_pool_max_idle_is_zero(): void
+    {
+        $manager = $this->manager(['max_idle' => 0]);
+        $store = new RedisStore($manager, 'pooltest:', 'default');
+        $released = false;
+
+        Coroutine\run(function () use ($manager, $store, &$released) {
+            $lock = $store->lock('lock-zero-idle-'.uniqid('', true), 30);
+            $this->assertTrue($lock->get());
+
+            $manager->releaseConnections();
+
+            $released = $lock->release();
+
+            $detached = $manager->detachConnections();
+            Context::clear();
+            $manager->releaseDetachedConnections($detached);
+        });
+
+        $this->assertTrue($released);
+    }
+
+    public function test_dirty_connection_released_mid_request_does_not_reacquire(): void
+    {
+        $manager = $this->manager();
+        $threw = false;
+
+        Coroutine\run(function () use ($manager, &$threw) {
+            $kept = $manager->connection();
+            $kept->select(14);
+
+            $manager->releaseConnections();
+
+            try {
+                $kept->get('pool:dirty-mid-release');
+            } catch (LogicException) {
+                $threw = true;
+            }
+
+            $detached = $manager->detachConnections();
+            Context::clear();
+            $manager->releaseDetachedConnections($detached);
+        });
+
+        $this->assertTrue($threw);
+    }
+
+    public function test_connection_released_mid_request_throws_after_worker_ends_request(): void
+    {
+        $manager = $this->manager();
+        $getThrew = false;
+        $packThrew = false;
+
+        Coroutine\run(function () use ($manager, &$getThrew, &$packThrew) {
+            $kept = $manager->connection();
+            $manager->releaseConnections();
+
+            // Simulate Worker::handle() tearing down the request in the same coroutine.
+            $detached = $manager->detachConnections();
+            Context::clear();
+            $manager->releaseDetachedConnections($detached);
+
+            try {
+                $kept->get('pool:after-worker-teardown');
+            } catch (LogicException) {
+                $getThrew = true;
+            }
+
+            try {
+                $kept->pack(['owner']);
+            } catch (LogicException) {
+                $packThrew = true;
+            }
+        });
+
+        $this->assertTrue($getThrew);
+        $this->assertTrue($packThrew);
+    }
+
+    public function test_connection_released_mid_request_throws_when_used_by_another_coroutine(): void
+    {
+        $manager = $this->manager();
+        $getThrew = false;
+        $packThrew = false;
+
+        Coroutine\run(function () use ($manager, &$getThrew, &$packThrew) {
+            $released = new Channel(1);
+            $checked = new Channel(1);
+            $kept = null;
+
+            Coroutine::create(function () use ($manager, $released, $checked, &$kept) {
+                $kept = $manager->connection();
+                $manager->releaseConnections();
+                $released->push(true);
+
+                // Stay alive while coroutine B attempts to use coroutine A's released lease.
+                $checked->pop();
+
+                $detached = $manager->detachConnections();
+                Context::clear();
+                $manager->releaseDetachedConnections($detached);
+            });
+
+            Coroutine::create(function () use ($released, $checked, &$kept, &$getThrew, &$packThrew) {
+                $released->pop();
+
+                try {
+                    $kept->get('pool:cross-coroutine');
+                } catch (LogicException) {
+                    $getThrew = true;
+                }
+
+                try {
+                    $kept->pack(['owner']);
+                } catch (LogicException) {
+                    $packThrew = true;
+                }
+
+                $checked->push(true);
+            });
+        });
+
+        $this->assertTrue($getThrew);
+        $this->assertTrue($packThrew);
+    }
+
+    public function test_reacquired_stateful_command_marks_active_lease_non_reusable(): void
+    {
+        $manager = $this->manager();
+        $reacquiredId = null;
+
+        Coroutine\run(function () use ($manager, &$reacquiredId) {
+            $kept = $manager->connection();
+            $manager->releaseConnections();
+
+            // Mutating DB through the mid-request-released lease must dirty the re-acquired lease.
+            $kept->select(14);
+            $reacquiredId = $this->clientId($manager->connection());
+
+            $detached = $manager->detachConnections();
+            Context::clear();
+            $manager->releaseDetachedConnections($detached);
+        });
+
+        $nextId = $this->request($manager, fn (Connection $redis) => $this->clientId($redis));
+
+        $this->assertNotSame($reacquiredId, $nextId);
+        $this->assertFalse($this->clientIsOpen($reacquiredId));
     }
 
     /**

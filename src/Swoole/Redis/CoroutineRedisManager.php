@@ -47,6 +47,21 @@ class CoroutineRedisManager extends BaseRedisManager
     public const CONTEXT_NAMES = 'octane.redis.connection_names';
 
     /**
+     * Context key holding the current coroutine's request token and manager for
+     * re-acquiring a clean pooled connection released mid-request.
+     *
+     * @var string
+     */
+    public const CONTEXT_REACQUIRER = 'octane.redis.reacquirer';
+
+    /**
+     * Monotonic per-worker counter identifying each coroutine request lifetime.
+     *
+     * @var int
+     */
+    protected static int $nextRequestToken = 0;
+
+    /**
      * A sibling manager configured without persistent connections.
      *
      * Persistent phpredis sockets are shared process-wide by persistent_id, so
@@ -106,6 +121,17 @@ class CoroutineRedisManager extends BaseRedisManager
 
         $connection = $this->configure($connection, $name);
 
+        if ($connection instanceof PooledPhpRedisConnection) {
+            $reacquirer = Context::get(self::CONTEXT_REACQUIRER);
+
+            if (! is_array($reacquirer)) {
+                $reacquirer = [++self::$nextRequestToken, $this];
+                Context::set(self::CONTEXT_REACQUIRER, $reacquirer);
+            }
+
+            $connection->bindToRequest($name, $reacquirer[0]);
+        }
+
         Context::set($key, $connection);
 
         $names = Context::get(self::CONTEXT_NAMES, []);
@@ -118,11 +144,18 @@ class CoroutineRedisManager extends BaseRedisManager
     /**
      * Close (or return to the pool) and forget the connections opened by the current coroutine.
      *
+     * Clean pooled leases released mid-request remain usable within the same live coroutine
+     * (transparently re-acquiring a connection if an in-flight Cache::lock() or limiter
+     * releases after a long wait), while any cross-request or post-teardown use throws.
+     *
      * @return int
      */
     public function releaseConnections(): int
     {
-        return $this->releaseDetachedConnections($this->detachConnections());
+        return $this->releaseDetachedConnections(
+            $this->detachConnections(false),
+            true,
+        );
     }
 
     /**
@@ -132,9 +165,10 @@ class CoroutineRedisManager extends BaseRedisManager
      * after the request has been torn down, so nothing from the request can still use a
      * socket that another request has borrowed from the pool.
      *
+     * @param  bool  $endRequest  Whether the coroutine's request is ending (invalidates mid-request re-acquire).
      * @return list<array{0: \Illuminate\Redis\Connections\Connection, 1: string|true}>
      */
-    public function detachConnections(): array
+    public function detachConnections(bool $endRequest = true): array
     {
         if (! Context::inCoroutine()) {
             return [];
@@ -155,6 +189,10 @@ class CoroutineRedisManager extends BaseRedisManager
 
         Context::delete(self::CONTEXT_NAMES);
 
+        if ($endRequest) {
+            Context::delete(self::CONTEXT_REACQUIRER);
+        }
+
         return $detached;
     }
 
@@ -162,20 +200,26 @@ class CoroutineRedisManager extends BaseRedisManager
      * Return detached connections to the pool, closing any the pool will not take.
      *
      * @param  list<array{0: \Illuminate\Redis\Connections\Connection, 1: string|true}>  $detached
+     * @param  bool  $allowSameRequestReacquire
      * @return int
      */
-    public function releaseDetachedConnections(array $detached): int
+    public function releaseDetachedConnections(array $detached, bool $allowSameRequestReacquire = false): int
     {
         $pool = $this->pool();
 
         foreach ($detached as [$connection, $poolKey]) {
+            $clean = false;
             $pooled = $pool !== null
                 && is_string($poolKey)
                 && $connection instanceof PooledPhpRedisConnection
-                && $pool->release($poolKey, $connection);
+                && $pool->release($poolKey, $connection, $allowSameRequestReacquire, $clean);
 
             if (! $pooled) {
                 $this->disconnectConnection($connection);
+
+                if ($connection instanceof PooledPhpRedisConnection) {
+                    $connection->detachClient($allowSameRequestReacquire && $clean);
+                }
             }
         }
 
@@ -196,6 +240,10 @@ class CoroutineRedisManager extends BaseRedisManager
 
             if (($connection = Context::get($key)) instanceof Connection) {
                 $this->disconnectConnection($connection);
+
+                if ($connection instanceof PooledPhpRedisConnection) {
+                    $connection->detachClient(false);
+                }
             }
 
             Context::delete($key);
