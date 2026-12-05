@@ -131,12 +131,19 @@ class RedisConnectionPool
      *
      * @param  string  $key
      * @param  \Laravel\Octane\Swoole\Redis\PooledPhpRedisConnection  $connection
+     * @param  bool  $allowSameRequestReacquire
+     * @param  bool|null  $clean  Set to true when the connection had no dirty state (even if not pooled due to capacity or lifetime).
      * @return bool
      */
-    public function release(string $key, PooledPhpRedisConnection $connection): bool
-    {
+    public function release(
+        string $key,
+        PooledPhpRedisConnection $connection,
+        bool $allowSameRequestReacquire = false,
+        ?bool &$clean = null,
+    ): bool {
         $loan = $this->loaned[$connection] ?? null;
         unset($this->loaned[$connection]);
+        $clean = false;
 
         if ($loan === null || $this->pid !== getmypid()) {
             return false;
@@ -147,10 +154,12 @@ class RedisConnectionPool
 
         $this->pruneExpired($key);
 
-        if (count($this->idle[$key] ?? []) >= $this->maxIdle
-            || $now - $created >= $this->maxLifetime
-            || ! $connection->canReturnToPool()
-            || $this->state($connection->client()) !== $state) {
+        $clean = $connection->canReturnToPool()
+            && $this->state($connection->client()) === $state;
+
+        if (! $clean
+            || count($this->idle[$key] ?? []) >= $this->maxIdle
+            || $now - $created >= $this->maxLifetime) {
             return false;
         }
 
@@ -158,7 +167,7 @@ class RedisConnectionPool
         $config = $connection->config();
 
         $this->idle[$key][] = [
-            'client' => $connection->detachClient(),
+            'client' => $connection->detachClient($allowSameRequestReacquire),
             'connector' => $connector,
             'config' => $config,
             'created' => $created,
