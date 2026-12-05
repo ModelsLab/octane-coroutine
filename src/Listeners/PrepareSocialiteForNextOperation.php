@@ -2,6 +2,7 @@
 
 namespace Laravel\Octane\Listeners;
 
+use Laravel\Octane\Swoole\Coroutine\RequestScope;
 use Laravel\Socialite\Contracts\Factory;
 
 class PrepareSocialiteForNextOperation
@@ -13,6 +14,10 @@ class PrepareSocialiteForNextOperation
      */
     public function handle($event): void
     {
+        if (RequestScope::hasUnresolvedScopedBinding($event->sandbox, Factory::class, 'Laravel\\Socialite\\SocialiteManager')) {
+            return;
+        }
+
         if (! $event->sandbox->resolved(Factory::class)) {
             return;
         }

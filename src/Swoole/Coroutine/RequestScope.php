@@ -81,6 +81,66 @@ class RequestScope
     private bool $configCloned = false;
 
     /**
+     * Cached results for custom HTTP kernel subclass checks on already-loaded classes.
+     *
+     * @var array<string, bool>
+     */
+    private static array $httpKernelSubclassCache = [];
+
+    /**
+     * Bounded negative cache of non-class container keys (e.g. 'events', 'db')
+     * that failed autoloading once, preventing repeated PSR-4 filesystem probes
+     * on every container make() call.
+     *
+     * @var array<string, true>
+     */
+    private static array $nonAutoloadableKernelKeys = [];
+
+    /**
+     * Cached ReflectionProperty lookups keyed by "Class\0property".
+     *
+     * @var array<string, \ReflectionProperty|false>
+     */
+    private static array $propertyReflectionCache = [];
+
+    /**
+     * Cached ReflectionMethod lookups keyed by "Class\0method".
+     *
+     * @var array<string, \ReflectionMethod|false>
+     */
+    private static array $methodReflectionCache = [];
+
+    /**
+     * Determine whether an Octane RequestReceived listener can skip eagerly
+     * resolving and resetting a request-scoped service in coroutine mode.
+     *
+     * In coroutine mode, RequestScope creates a fresh, already-clean isolated
+     * clone lazily on first access. Eagerly calling $sandbox->make() inside a
+     * RequestReceived listener forces RequestScope to clone and initialize
+     * services the request never touches.
+     */
+    public static function hasUnresolvedScopedBinding(object $sandbox, string ...$keys): bool
+    {
+        if (! $sandbox instanceof CoroutineApplication) {
+            return false;
+        }
+
+        $scope = Context::get('octane.request_scope');
+
+        if (! $scope instanceof self) {
+            return false;
+        }
+
+        foreach ($keys as $key) {
+            if ($scope->has($key)) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /**
      * Create a new RequestScope instance.
      *
      * @param  \Illuminate\Foundation\Application  $app
@@ -321,31 +381,13 @@ class RequestScope
      */
     protected function resolveSpecializedBinding(string $key, Application $sandbox)
     {
-        if ($this->isHttpKernelBinding($key)) {
-            return $this->createHttpKernel($sandbox);
-        }
-
-        if ($this->isLab404ImpersonateManagerBinding($key)) {
-            return $this->createLab404ImpersonateManager($sandbox);
-        }
-
-        if ($this->isSocialiteFactoryBinding($key)) {
-            return $this->createSocialiteManager($sandbox);
-        }
-
-        if ($this->isBreadcrumbsManagerBinding($key)) {
-            return $this->createBreadcrumbsManager($sandbox);
-        }
-
-        if ($this->isSentryHubBinding($key)) {
-            return $this->createSentryHub();
-        }
-
-        if ($this->isSentryTracingMiddlewareBinding($key)) {
-            return $this->createSentryTracingMiddleware();
-        }
-
         return match ($key) {
+            \Illuminate\Contracts\Http\Kernel::class, \Illuminate\Foundation\Http\Kernel::class => $this->createHttpKernel($sandbox),
+            'Lab404\\Impersonate\\Services\\ImpersonateManager' => class_exists($key) ? $this->createLab404ImpersonateManager($sandbox) : null,
+            'Laravel\\Socialite\\Contracts\\Factory', 'Laravel\\Socialite\\SocialiteManager' => class_exists('Laravel\\Socialite\\SocialiteManager') ? $this->createSocialiteManager($sandbox) : null,
+            'Diglactic\\Breadcrumbs\\Manager' => class_exists($key) ? $this->createBreadcrumbsManager($sandbox) : null,
+            'sentry', 'Sentry\\State\\HubInterface' => $this->isSentryHubBinding($key) ? $this->createSentryHub() : null,
+            'Sentry\\Laravel\\Tracing\\Middleware' => class_exists($key) ? $this->createSentryTracingMiddleware() : null,
             'auth' => $this->createAuthManager($sandbox),
             \Illuminate\Bus\Dispatcher::class => $this->createBusDispatcher($sandbox),
             'auth.driver' => $this->createAuthDriver($sandbox),
@@ -378,7 +420,7 @@ class RequestScope
             \Illuminate\Routing\Contracts\CallableDispatcher::class => new \Illuminate\Routing\CallableDispatcher($sandbox),
             \Illuminate\Routing\Contracts\ControllerDispatcher::class => new \Illuminate\Routing\ControllerDispatcher($sandbox),
             \Illuminate\Contracts\Routing\ResponseFactory::class => $this->createResponseFactory($sandbox),
-            default => null,
+            default => $this->isHttpKernelSubclass($key) ? $this->createHttpKernel($sandbox) : null,
         };
     }
 
@@ -529,13 +571,13 @@ class RequestScope
      */
     protected function initializeSentryHubForCoroutine(): void
     {
-        if (! class_exists('Sentry\\SentrySdk')
-            || ! interface_exists('Sentry\\State\\HubInterface')
-            || ! class_exists('Sentry\\State\\Hub')) {
+        if (! $this->app->bound('sentry') && ! $this->app->bound('Sentry\\State\\HubInterface')) {
             return;
         }
 
-        if (! $this->app->bound('sentry') && ! $this->app->bound('Sentry\\State\\HubInterface')) {
+        if (! class_exists('Sentry\\SentrySdk')
+            || ! interface_exists('Sentry\\State\\HubInterface')
+            || ! class_exists('Sentry\\State\\Hub')) {
             return;
         }
 
@@ -623,7 +665,37 @@ class RequestScope
     {
         return $key === \Illuminate\Contracts\Http\Kernel::class
             || $key === \Illuminate\Foundation\Http\Kernel::class
-            || (class_exists($key) && is_subclass_of($key, \Illuminate\Foundation\Http\Kernel::class));
+            || $this->isHttpKernelSubclass($key);
+    }
+
+    /**
+     * Determine if a non-standard container key is a custom Http\Kernel subclass
+     * without repeatedly invoking the PSR-4 autoloader for container aliases
+     * like 'events' or 'db'.
+     */
+    protected function isHttpKernelSubclass(string $key): bool
+    {
+        if (isset(self::$httpKernelSubclassCache[$key])) {
+            return self::$httpKernelSubclassCache[$key];
+        }
+
+        if (class_exists($key, false)) {
+            return self::$httpKernelSubclassCache[$key] = is_subclass_of($key, \Illuminate\Foundation\Http\Kernel::class);
+        }
+
+        if (isset(self::$nonAutoloadableKernelKeys[$key])) {
+            return false;
+        }
+
+        if (class_exists($key)) {
+            return self::$httpKernelSubclassCache[$key] = is_subclass_of($key, \Illuminate\Foundation\Http\Kernel::class);
+        }
+
+        if (count(self::$nonAutoloadableKernelKeys) < 512) {
+            self::$nonAutoloadableKernelKeys[$key] = true;
+        }
+
+        return false;
     }
 
     /**
@@ -636,15 +708,13 @@ class RequestScope
      */
     protected function rememberAliasBindings(string $key, $resolved): void
     {
-        if ($this->isHttpKernelBinding($key) && is_object($resolved)) {
-            $this->bindings[\Illuminate\Contracts\Http\Kernel::class] = $resolved;
-            $this->bindings[\Illuminate\Foundation\Http\Kernel::class] = $resolved;
-            $this->bindings[$resolved::class] = $resolved;
-
-            return;
-        }
-
         match ($key) {
+            \Illuminate\Contracts\Http\Kernel::class,
+            \Illuminate\Foundation\Http\Kernel::class => is_object($resolved) ? $this->storeScopedAliases([
+                \Illuminate\Contracts\Http\Kernel::class,
+                \Illuminate\Foundation\Http\Kernel::class,
+                $resolved::class,
+            ], $resolved) : null,
             'request',
             \Illuminate\Http\Request::class,
             \Symfony\Component\HttpFoundation\Request::class => $this->storeScopedAliases([
@@ -723,7 +793,13 @@ class RequestScope
                 'queue.connection',
                 \Illuminate\Contracts\Queue\Queue::class,
             ], $resolved),
-            default => null,
+            default => (is_object($resolved) && $this->isHttpKernelSubclass($key))
+                ? $this->storeScopedAliases([
+                    \Illuminate\Contracts\Http\Kernel::class,
+                    \Illuminate\Foundation\Http\Kernel::class,
+                    $resolved::class,
+                ], $resolved)
+                : null,
         };
     }
 
@@ -786,9 +862,27 @@ class RequestScope
      */
     private function releaseScopedResources(): void
     {
+        if ($this->bindings === [] && $this->resolvedBindings === []) {
+            return;
+        }
+
         $seen = [];
 
-        foreach (array_merge($this->bindings, $this->resolvedBindings) as $resource) {
+        foreach ($this->bindings as $resource) {
+            if (! is_object($resource)) {
+                continue;
+            }
+
+            $objectId = spl_object_id($resource);
+            if (isset($seen[$objectId])) {
+                continue;
+            }
+
+            $seen[$objectId] = true;
+            $this->releaseScopedResource($resource);
+        }
+
+        foreach ($this->resolvedBindings as $resource) {
             if (! is_object($resource)) {
                 continue;
             }
@@ -821,6 +915,22 @@ class RequestScope
             }
 
             if ($resource instanceof CacheManager) {
+                if ($resource::class === CacheManager::class) {
+                    $stores = $this->getObjectProperty($resource, 'stores');
+
+                    if ($stores === []) {
+                        return;
+                    }
+
+                    if (is_array($stores)) {
+                        foreach (array_keys($stores) as $store) {
+                            $resource->forgetDriver($store);
+                        }
+
+                        return;
+                    }
+                }
+
                 foreach ($this->cacheStoreNames() as $store) {
                     $resource->forgetDriver($store);
                 }
@@ -1693,18 +1803,13 @@ class RequestScope
      */
     protected function setObjectProperty(object $object, string $property, $value): void
     {
+        $instanceProperty = $this->resolvePropertyReflection($object::class, $property);
+
+        if ($instanceProperty === null) {
+            return;
+        }
+
         try {
-            $reflection = new ReflectionClass($object);
-
-            while (! $reflection->hasProperty($property) && $reflection->getParentClass()) {
-                $reflection = $reflection->getParentClass();
-            }
-
-            if (! $reflection->hasProperty($property)) {
-                return;
-            }
-
-            $instanceProperty = $reflection->getProperty($property);
             $instanceProperty->setValue($object, $value);
         } catch (ReflectionException) {
             // If the implementation changes upstream, fall back gracefully.
@@ -1720,19 +1825,13 @@ class RequestScope
      */
     protected function getObjectProperty(object $object, string $property)
     {
+        $instanceProperty = $this->resolvePropertyReflection($object::class, $property);
+
+        if ($instanceProperty === null) {
+            return null;
+        }
+
         try {
-            $reflection = new ReflectionClass($object);
-
-            while (! $reflection->hasProperty($property) && $reflection->getParentClass()) {
-                $reflection = $reflection->getParentClass();
-            }
-
-            if (! $reflection->hasProperty($property)) {
-                return null;
-            }
-
-            $instanceProperty = $reflection->getProperty($property);
-
             return $instanceProperty->getValue($object);
         } catch (ReflectionException) {
             return null;
@@ -1749,21 +1848,87 @@ class RequestScope
      */
     protected function invokeObjectMethod(object $object, string $method, array $parameters = [])
     {
+        $instanceMethod = $this->resolveMethodReflection($object::class, $method);
+
+        if ($instanceMethod === null) {
+            return null;
+        }
+
         try {
-            $reflection = new ReflectionClass($object);
+            return $instanceMethod->invokeArgs($object, $parameters);
+        } catch (ReflectionException) {
+            return null;
+        }
+    }
+
+    /**
+     * Resolve and cache a ReflectionProperty along a class hierarchy.
+     *
+     * @param  class-string  $class
+     */
+    private function resolvePropertyReflection(string $class, string $property): ?\ReflectionProperty
+    {
+        $cacheKey = $class."\0".$property;
+
+        if (array_key_exists($cacheKey, self::$propertyReflectionCache)) {
+            $cached = self::$propertyReflectionCache[$cacheKey];
+
+            return $cached === false ? null : $cached;
+        }
+
+        try {
+            $reflection = new ReflectionClass($class);
+
+            while (! $reflection->hasProperty($property) && $reflection->getParentClass()) {
+                $reflection = $reflection->getParentClass();
+            }
+
+            if (! $reflection->hasProperty($property)) {
+                self::$propertyReflectionCache[$cacheKey] = false;
+
+                return null;
+            }
+
+            return self::$propertyReflectionCache[$cacheKey] = $reflection->getProperty($property);
+        } catch (ReflectionException) {
+            self::$propertyReflectionCache[$cacheKey] = false;
+
+            return null;
+        }
+    }
+
+    /**
+     * Resolve and cache a ReflectionMethod along a class hierarchy.
+     *
+     * @param  class-string  $class
+     */
+    private function resolveMethodReflection(string $class, string $method): ?\ReflectionMethod
+    {
+        $cacheKey = $class."\0".$method;
+
+        if (array_key_exists($cacheKey, self::$methodReflectionCache)) {
+            $cached = self::$methodReflectionCache[$cacheKey];
+
+            return $cached === false ? null : $cached;
+        }
+
+        try {
+            $reflection = new ReflectionClass($class);
 
             while (! $reflection->hasMethod($method) && $reflection->getParentClass()) {
                 $reflection = $reflection->getParentClass();
             }
 
             if (! $reflection->hasMethod($method)) {
+                self::$methodReflectionCache[$cacheKey] = false;
+
                 return null;
             }
 
-            $instanceMethod = $reflection->getMethod($method);
-
-            return $instanceMethod->invokeArgs($object, $parameters);
+            return self::$methodReflectionCache[$cacheKey] = $reflection->getMethod($method);
         } catch (ReflectionException) {
+            self::$methodReflectionCache[$cacheKey] = false;
+
             return null;
         }
     }

@@ -26,16 +26,15 @@ class Context
      */
     public static function get(string $key, $default = null)
     {
-        $cid = Coroutine::getCid();
-        
-        if ($cid < 0) {
+        $context = Coroutine::getContext();
+
+        if ($context === null) {
             return static::$globalContext[$key] ?? $default;
         }
-        
-        $context = Coroutine::getContext($cid);
+
         return $context[$key] ?? $default;
     }
-    
+
     /**
      * Set data in coroutine context
      *
@@ -45,17 +44,17 @@ class Context
      */
     public static function set(string $key, $value): void
     {
-        $cid = Coroutine::getCid();
-        
-        if ($cid < 0) {
+        $context = Coroutine::getContext();
+
+        if ($context === null) {
             static::$globalContext[$key] = $value;
+
             return;
         }
-        
-        $context = Coroutine::getContext($cid);
+
         $context[$key] = $value;
     }
-    
+
     /**
      * Check if key exists in context
      *
@@ -64,16 +63,15 @@ class Context
      */
     public static function has(string $key): bool
     {
-        $cid = Coroutine::getCid();
-        
-        if ($cid < 0) {
+        $context = Coroutine::getContext();
+
+        if ($context === null) {
             return isset(static::$globalContext[$key]);
         }
-        
-        $context = Coroutine::getContext($cid);
+
         return isset($context[$key]);
     }
-    
+
     /**
      * Remove a value from the context
      *
@@ -82,17 +80,17 @@ class Context
      */
     public static function delete(string $key): void
     {
-        $cid = Coroutine::getCid();
-        
-        if ($cid < 0) {
+        $context = Coroutine::getContext();
+
+        if ($context === null) {
             unset(static::$globalContext[$key]);
+
             return;
         }
-        
-        $context = Coroutine::getContext($cid);
+
         unset($context[$key]);
     }
-    
+
     /**
      * Clear all context data for current coroutine
      *
@@ -100,19 +98,25 @@ class Context
      */
     public static function clear(): void
     {
-        $cid = Coroutine::getCid();
-        
-        if ($cid < 0) {
+        $context = Coroutine::getContext();
+
+        if ($context === null) {
             static::$globalContext = [];
+
             return;
         }
-        
-        $context = Coroutine::getContext($cid);
-        foreach ($context as $key => $_) {
+
+        if ($context instanceof \ArrayObject) {
+            $context->exchangeArray([]);
+
+            return;
+        }
+
+        foreach (array_keys(iterator_to_array($context)) as $key) {
             unset($context[$key]);
         }
     }
-    
+
     /**
      * Get all context data for current coroutine
      *
@@ -120,14 +124,15 @@ class Context
      */
     public static function all(): array
     {
-        $cid = Coroutine::getCid();
-        
-        if ($cid < 0) {
+        $context = Coroutine::getContext();
+
+        if ($context === null) {
             return static::$globalContext;
         }
-        
-        $context = Coroutine::getContext($cid);
-        return iterator_to_array($context);
+
+        return $context instanceof \ArrayObject
+            ? $context->getArrayCopy()
+            : iterator_to_array($context);
     }
     
     /**

@@ -61,17 +61,15 @@ class CurrentApplication
     public static function get(): ?Application
     {
         // Check if we're in a coroutine
-        if (class_exists(Coroutine::class) && Coroutine::getCid() > 0) {
-            // Try the current app key first
-            $app = Context::get(self::CONTEXT_KEY);
-            if ($app) {
-                return $app;
-            }
+        if (class_exists(Coroutine::class, false)) {
+            $context = Coroutine::getContext();
 
-            // Fall back to the key used by CoroutineApplication
-            $app = Context::get('octane.app');
-            if ($app) {
-                return $app;
+            if ($context !== null) {
+                $app = $context[self::CONTEXT_KEY] ?? $context['octane.app'] ?? null;
+
+                if ($app) {
+                    return $app;
+                }
             }
         }
 

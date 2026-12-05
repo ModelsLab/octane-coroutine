@@ -2,6 +2,8 @@
 
 namespace Laravel\Octane\Listeners;
 
+use Laravel\Octane\Swoole\Coroutine\RequestScope;
+
 class FlushSessionState
 {
     /**
@@ -11,6 +13,10 @@ class FlushSessionState
      */
     public function handle($event): void
     {
+        if (RequestScope::hasUnresolvedScopedBinding($event->sandbox, 'session', 'session.store')) {
+            return;
+        }
+
         if (! $event->sandbox->resolved('session')) {
             return;
         }

@@ -3,6 +3,9 @@
 namespace Laravel\Octane\Listeners;
 
 use Carbon\Laravel\ServiceProvider as CarbonServiceProvider;
+use Illuminate\Contracts\Translation\Translator as TranslatorContract;
+use Illuminate\Translation\Translator;
+use Laravel\Octane\Swoole\Coroutine\RequestScope;
 
 class FlushLocaleState
 {
@@ -13,12 +16,14 @@ class FlushLocaleState
      */
     public function handle($event): void
     {
-        $config = $event->sandbox->make('config');
+        if (! RequestScope::hasUnresolvedScopedBinding($event->sandbox, 'translator', TranslatorContract::class, Translator::class)) {
+            $config = $event->sandbox->make('config');
 
-        tap($event->sandbox->make('translator'), function ($translator) use ($config) {
-            $translator->setLocale($config->get('app.locale'));
-            $translator->setFallback($config->get('app.fallback_locale'));
-        });
+            tap($event->sandbox->make('translator'), function ($translator) use ($config) {
+                $translator->setLocale($config->get('app.locale'));
+                $translator->setFallback($config->get('app.fallback_locale'));
+            });
+        }
 
         $provider = tap(new CarbonServiceProvider($event->app))->updateLocale();
 

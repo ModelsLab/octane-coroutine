@@ -20,16 +20,18 @@ class ScopedRouter extends Router
 {
     public function __construct(Router $router, Container $container)
     {
-        parent::__construct($this->readProperty($router, 'events'), $container);
+        parent::__construct($router->events, $container);
 
         $this->routes = $router->getRoutes();
         $this->middleware = $router->getMiddleware();
         $this->middlewareGroups = $router->getMiddlewareGroups();
         $this->middlewarePriority = $router->middlewarePriority;
-        $this->binders = $this->readProperty($router, 'binders') ?? [];
-        $this->patterns = $this->readProperty($router, 'patterns') ?? [];
-        $this->groupStack = $this->readProperty($router, 'groupStack') ?? [];
-        $this->implicitBindingCallback = $this->readProperty($router, 'implicitBindingCallback');
+        $this->binders = $router->binders ?? [];
+        $this->patterns = $router->patterns ?? [];
+        $this->groupStack = $router->groupStack ?? [];
+        $this->implicitBindingCallback = isset($router->implicitBindingCallback)
+            ? $router->implicitBindingCallback
+            : null;
     }
 
     /**

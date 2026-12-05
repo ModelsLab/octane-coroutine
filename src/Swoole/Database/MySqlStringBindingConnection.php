@@ -61,6 +61,94 @@ class MySqlStringBindingConnection extends MySqlConnection
     protected ?int $statementCacheLimit = null;
 
     /**
+     * Whether the current borrower may have created or observed a PDOStatement
+     * outside $this->statementCache.
+     */
+    protected bool $hasUncachedStatements = false;
+
+    /**
+     * Nesting counter for internal PDO lookups made by cached query paths.
+     */
+    protected int $internalPdoDepth = 0;
+
+    /**
+     * Whether the current borrower may have created or observed a PDOStatement
+     * outside the connection's internal statement cache.
+     *
+     * When false, every statement used since checkout stayed inside
+     * $this->statementCache and was drained with closeCursor(), so no
+     * PDOStatement can be trapped in userland cycle garbage waiting to send
+     * COM_STMT_CLOSE while another coroutine uses this connection.
+     */
+    public function mayHaveUncachedStatements(): bool
+    {
+        return $this->hasUncachedStatements;
+    }
+
+    /**
+     * Reset uncached-statement tracking when a pool hands this connection to a
+     * fresh borrower.
+     */
+    public function clearUncachedStatementsFlag(): void
+    {
+        $this->hasUncachedStatements = false;
+    }
+
+    /**
+     * {@inheritdoc}
+     */
+    public function getPdo()
+    {
+        if ($this->internalPdoDepth === 0) {
+            $this->hasUncachedStatements = true;
+        }
+
+        return parent::getPdo();
+    }
+
+    /**
+     * {@inheritdoc}
+     */
+    public function getReadPdo()
+    {
+        if ($this->internalPdoDepth === 0) {
+            $this->hasUncachedStatements = true;
+        }
+
+        return parent::getReadPdo();
+    }
+
+    /**
+     * Fetch the write PDO for an internal cached query without marking the
+     * connection as having uncached external statements.
+     */
+    protected function getPdoInternal()
+    {
+        $this->internalPdoDepth++;
+
+        try {
+            return parent::getPdo();
+        } finally {
+            $this->internalPdoDepth--;
+        }
+    }
+
+    /**
+     * Fetch the select PDO for an internal cached query without marking the
+     * connection as having uncached external statements.
+     */
+    protected function getPdoForSelectInternal(bool $useReadPdo = true)
+    {
+        $this->internalPdoDepth++;
+
+        try {
+            return $this->getPdoForSelect($useReadPdo);
+        } finally {
+            $this->internalPdoDepth--;
+        }
+    }
+
+    /**
      * @param  \PDOStatement  $statement
      * @param  array  $bindings
      */
@@ -122,24 +210,32 @@ class MySqlStringBindingConnection extends MySqlConnection
                 return [];
             }
 
-            $pdo = $this->getPdoForSelect($useReadPdo);
-            $statement = $this->cachedPrepare($pdo, $query);
-
-            $this->bindValues($statement, $this->prepareBindings($bindings));
+            $pdo = $this->getPdoForSelectInternal($useReadPdo);
+            $statement = null;
 
             try {
+                $statement = $this->cachedPrepare($pdo, $query);
+
+                $this->bindValues($statement, $this->prepareBindings($bindings));
+
                 $this->executeCached($statement, $pdo, $query, $bindings);
 
                 return $statement->fetchAll(...$fetchUsing);
+            } catch (\Throwable $e) {
+                $this->hasUncachedStatements = true;
+
+                throw $e;
             } finally {
                 // Always drain: a cached statement no longer frees its result
                 // in a destructor, and on the unbuffered connections two of
                 // the apps run, an abandoned result set wedges the session
                 // (2014 on every later query) - closeCursor un-wedges it.
-                try {
-                    $statement->closeCursor();
-                } catch (\Throwable) {
-                    // The connection may already be gone; nothing to drain.
+                if ($statement !== null) {
+                    try {
+                        $statement->closeCursor();
+                    } catch (\Throwable) {
+                        // The connection may already be gone; nothing to drain.
+                    }
                 }
             }
         });
@@ -163,20 +259,27 @@ class MySqlStringBindingConnection extends MySqlConnection
                 return true;
             }
 
-            $pdo = $this->getPdo();
-            $statement = $this->cachedPrepare($pdo, $query);
+            $pdo = $this->getPdoInternal();
 
-            $this->bindValues($statement, $this->prepareBindings($bindings));
+            try {
+                $statement = $this->cachedPrepare($pdo, $query);
 
-            $this->recordsHaveBeenModified();
+                $this->bindValues($statement, $this->prepareBindings($bindings));
 
-            $result = $this->executeCached($statement, $pdo, $query, $bindings);
+                $this->recordsHaveBeenModified();
 
-            $this->lastInsertId = $this->getPdo()->lastInsertId($sequence);
+                $result = $this->executeCached($statement, $pdo, $query, $bindings);
 
-            $statement->closeCursor();
+                $this->lastInsertId = $this->getPdoInternal()->lastInsertId($sequence);
 
-            return $result;
+                $statement->closeCursor();
+
+                return $result;
+            } catch (\Throwable $e) {
+                $this->hasUncachedStatements = true;
+
+                throw $e;
+            }
         });
     }
 
@@ -194,18 +297,25 @@ class MySqlStringBindingConnection extends MySqlConnection
                 return true;
             }
 
-            $pdo = $this->getPdo();
-            $statement = $this->cachedPrepare($pdo, $query);
+            $pdo = $this->getPdoInternal();
 
-            $this->bindValues($statement, $this->prepareBindings($bindings));
+            try {
+                $statement = $this->cachedPrepare($pdo, $query);
 
-            $this->recordsHaveBeenModified();
+                $this->bindValues($statement, $this->prepareBindings($bindings));
 
-            $result = $this->executeCached($statement, $pdo, $query, $bindings);
+                $this->recordsHaveBeenModified();
 
-            $statement->closeCursor();
+                $result = $this->executeCached($statement, $pdo, $query, $bindings);
 
-            return $result;
+                $statement->closeCursor();
+
+                return $result;
+            } catch (\Throwable $e) {
+                $this->hasUncachedStatements = true;
+
+                throw $e;
+            }
         });
     }
 
@@ -223,20 +333,27 @@ class MySqlStringBindingConnection extends MySqlConnection
                 return 0;
             }
 
-            $pdo = $this->getPdo();
-            $statement = $this->cachedPrepare($pdo, $query);
+            $pdo = $this->getPdoInternal();
 
-            $this->bindValues($statement, $this->prepareBindings($bindings));
+            try {
+                $statement = $this->cachedPrepare($pdo, $query);
 
-            $this->executeCached($statement, $pdo, $query, $bindings);
+                $this->bindValues($statement, $this->prepareBindings($bindings));
 
-            $this->recordsHaveBeenModified(
-                ($count = $statement->rowCount()) > 0
-            );
+                $this->executeCached($statement, $pdo, $query, $bindings);
 
-            $statement->closeCursor();
+                $this->recordsHaveBeenModified(
+                    ($count = $statement->rowCount()) > 0
+                );
 
-            return $count;
+                $statement->closeCursor();
+
+                return $count;
+            } catch (\Throwable $e) {
+                $this->hasUncachedStatements = true;
+
+                throw $e;
+            }
         });
     }
 
@@ -247,6 +364,10 @@ class MySqlStringBindingConnection extends MySqlConnection
      */
     protected function cachedPrepare(PDO $pdo, string $query): \PDOStatement
     {
+        if ($this->events !== null && $this->events->hasListeners(\Illuminate\Database\Events\StatementPrepared::class)) {
+            $this->hasUncachedStatements = true;
+        }
+
         $key = spl_object_id($pdo).'|'.$query;
 
         if (isset($this->statementCache[$key])) {
@@ -339,7 +460,10 @@ class MySqlStringBindingConnection extends MySqlConnection
      */
     public function flushStatementCache(): void
     {
-        $this->statementCache = [];
+        if ($this->statementCache !== []) {
+            $this->hasUncachedStatements = true;
+            $this->statementCache = [];
+        }
     }
 
     protected function statementCacheIsEnabled(): bool

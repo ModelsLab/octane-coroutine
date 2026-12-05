@@ -2,7 +2,9 @@
 
 namespace Laravel\Octane\Listeners;
 
+use Laravel\Octane\Swoole\Coroutine\RequestScope;
 use Monolog\ResettableInterface;
+use Psr\Log\LoggerInterface;
 
 class FlushMonologState
 {
@@ -13,6 +15,10 @@ class FlushMonologState
      */
     public function handle($event): void
     {
+        if (RequestScope::hasUnresolvedScopedBinding($event->sandbox, 'log', LoggerInterface::class)) {
+            return;
+        }
+
         if (! $event->sandbox->resolved('log')) {
             return;
         }

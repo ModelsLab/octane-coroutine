@@ -136,4 +136,26 @@ class CoroutineContextTest extends TestCase
 
         $this->assertNull($result);
     }
+
+    public function test_clear_removes_every_key_inside_swoole_coroutine(): void
+    {
+        if (! class_exists(\Swoole\Coroutine::class) || ! function_exists('Swoole\\Coroutine\\run')) {
+            $this->markTestSkipped('Swoole coroutine support is required.');
+        }
+
+        $remaining = null;
+
+        \Swoole\Coroutine\run(function () use (&$remaining) {
+            Context::set('k1', 'v1');
+            Context::set('k2', 'v2');
+            Context::set('k3', 'v3');
+            Context::set('k4', 'v4');
+
+            Context::clear();
+
+            $remaining = Context::all();
+        });
+
+        $this->assertSame([], $remaining);
+    }
 }

@@ -2,6 +2,9 @@
 
 namespace Laravel\Octane\Listeners;
 
+use Laravel\Octane\Swoole\Coroutine\RequestScope;
+use Psr\Log\LoggerInterface;
+
 class FlushLogContext
 {
     /**
@@ -11,6 +14,10 @@ class FlushLogContext
      */
     public function handle($event): void
     {
+        if (RequestScope::hasUnresolvedScopedBinding($event->sandbox, 'log', LoggerInterface::class)) {
+            return;
+        }
+
         if (! $event->sandbox->resolved('log')) {
             return;
         }

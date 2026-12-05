@@ -3,6 +3,7 @@
 namespace Laravel\Octane\Listeners;
 
 use Illuminate\Session\DatabaseSessionHandler;
+use Laravel\Octane\Swoole\Coroutine\RequestScope;
 
 class GiveNewApplicationInstanceToDatabaseSessionHandler
 {
@@ -13,6 +14,10 @@ class GiveNewApplicationInstanceToDatabaseSessionHandler
      */
     public function handle($event): void
     {
+        if (RequestScope::hasUnresolvedScopedBinding($event->sandbox, 'session', 'session.store')) {
+            return;
+        }
+
         if (! $event->sandbox->resolved('session')) {
             return;
         }
