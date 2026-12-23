@@ -1695,6 +1695,13 @@ class RequestScope
             $this->setObjectProperty($compiler, $property, $value);
         }
 
+        // An app's own filesystem class is left as it is.
+        $files = $this->getObjectProperty($compiler, 'files');
+
+        if (is_object($files) && $files::class === \Illuminate\Filesystem\Filesystem::class) {
+            $this->setObjectProperty($compiler, 'files', new CompiledViewFiles);
+        }
+
         return $compiler;
     }
 

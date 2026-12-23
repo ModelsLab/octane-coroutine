@@ -6,6 +6,7 @@ use Illuminate\Foundation\Application;
 use Laravel\Octane\ApplicationFactory;
 use Laravel\Octane\Octane;
 use Laravel\Octane\Stream;
+use Laravel\Octane\Swoole\Coroutine\ComponentViewFactory;
 use Laravel\Octane\Swoole\Coroutine\Context;
 use Laravel\Octane\Swoole\Coroutine\CoordinatorManager;
 use Laravel\Octane\Swoole\Coroutine\FacadeCache;
@@ -173,6 +174,7 @@ class OnWorkerStart
         FacadeCache::disable();
 
         $this->prepareCoroutineApplicationForWorkerBoot($baseApp, $coroutineApp);
+        ComponentViewFactory::install($baseApp);
 
         Context::set('octane.worker_id', $workerId);
         Context::set('octane.worker_pid', $this->workerState->workerPid);
