@@ -231,22 +231,42 @@ class CoroutineBladeCompiler extends BladeCompiler
      */
     private function compileFile($path): void
     {
+        $now = time();
+        $modified = $path && $this->files->exists($path) ? $this->files->lastModified($path) : $now;
+
         parent::compile($path);
 
-        if (! $path || $this->cachePath === null) {
+        // A source that changed in this second can change again in it.
+        if ($modified < $now) {
+            $this->markCompiled($this->getCompiledPath($path), $modified);
+        }
+    }
+
+    /**
+     * Make an unchanged compiled file one second newer than its source.
+     *
+     * A view counts as expired while its compiled file is not newer than its
+     * source, and the framework does not write an unchanged file again. An inline
+     * view gets both files in the same second, so each request compiled it. A
+     * later change of the source is still newer than the compiled file.
+     */
+    private function markCompiled(string $compiled, int $modified): void
+    {
+        if (! $this->files->exists($compiled) || $this->files->lastModified($compiled) > $modified) {
             return;
         }
 
-        // A view counts as expired while its compiled file is not newer than its
-        // source, and an unchanged compiled file is not written again. An inline
-        // view gets both files in the same second, so without this every request
-        // compiles it. Laravel 13 does the same.
-        $compiled = $this->getCompiledPath($path);
-        $modified = $this->files->lastModified($path);
+        $contents = @file_get_contents($compiled);
 
-        if ($this->files->exists($compiled) && $modified >= $this->files->lastModified($compiled)) {
-            @touch($compiled, $modified + 1);
+        if ($contents === false || $contents === '') {
+            return;
         }
+
+        // Not touch() on the file itself: that makes an empty file when the views
+        // are cleared at the same time.
+        $copy = $compiled.'.'.bin2hex(random_bytes(4));
+        $this->files->replace($copy, $contents);
+        @touch($copy, $modified + 1) && @rename($copy, $compiled);
     }
 
     /**

@@ -245,6 +245,7 @@ class CoroutineBladeCompilerTest extends TestCase
     public function test_a_view_is_compiled_once_for_all_requests_that_wait_for_it(): void
     {
         file_put_contents($this->directory.'/views/shared.blade.php', '@count<p>{{ $marker }}</p>');
+        touch($this->directory.'/views/shared.blade.php', time() - 60);
 
         $compiles = 0;
         $requests = [];
@@ -253,8 +254,6 @@ class CoroutineBladeCompilerTest extends TestCase
             $requests["request-{$request}"] = "<b>{$request}</b>@include('shared')";
         }
 
-        // Twice: a view whose two files are from the same second was compiled for
-        // every request, also when nothing was new.
         $results = $this->renderInConcurrentRequests([$requests, $requests], function (Application $app) use (&$compiles): void {
             $app->make('blade.compiler')->directive('count', function () use (&$compiles): string {
                 $compiles++;
@@ -266,6 +265,52 @@ class CoroutineBladeCompilerTest extends TestCase
         $this->assertSame('<b>7</b><p>request-7</p>', $results[0]['request-7']);
         $this->assertCount(20, array_unique($results[1]));
         $this->assertSame(1, $compiles);
+    }
+
+    public function test_an_unchanged_view_from_the_same_second_is_marked_as_compiled(): void
+    {
+        $compiler = $this->applicationWithViews()->make('blade.compiler');
+        $path = $this->directory.'/views/inline.blade.php';
+        file_put_contents($path, '<p>{{ $marker }}</p>');
+        $compiler->compile($path);
+        $compiled = $compiler->getCompiledPath($path);
+        $contents = file_get_contents($compiled);
+        $second = time() - 60;
+        touch($path, $second);
+        touch($compiled, $second);
+        $this->assertTrue($compiler->isExpired($path));
+
+        $compiler->compile($path);
+
+        $this->assertFalse($compiler->isExpired($path));
+        $this->assertSame($second + 1, filemtime($compiled));
+        $this->assertSame($contents, file_get_contents($compiled));
+        $this->assertSame([$compiled], glob($this->directory.'/compiled/*'));
+
+        // An edit right after it is newer again.
+        touch($path, $second + 1);
+        clearstatcache();
+        $this->assertTrue($compiler->isExpired($path));
+    }
+
+    public function test_a_view_that_changes_within_one_second_shows_each_change(): void
+    {
+        $app = $this->applicationWithViews();
+        $path = $this->directory.'/views/changing.blade.php';
+        $shown = [];
+
+        foreach (['a', 'b', 'c'] as $contents) {
+            file_put_contents($path, $contents);
+            clearstatcache();
+            $app->make('view.engine.resolver')->forget('blade');
+
+            // Two requests per change: the second one finds an unchanged view.
+            $shown[] = $app->make('view')->file($path)->render();
+            $app->make('view.engine.resolver')->forget('blade');
+            $shown[] = $app->make('view')->file($path)->render();
+        }
+
+        $this->assertSame(['a', 'a', 'b', 'b', 'c', 'c'], $shown);
     }
 
     public function test_a_long_queue_of_new_views_still_uses_the_one_compiler(): void
