@@ -244,12 +244,13 @@ class CoroutineBladeCompilerTest extends TestCase
 
     public function test_a_view_is_compiled_once_for_all_requests_that_wait_for_it(): void
     {
+        file_put_contents($this->directory.'/views/shared.blade.php', '@count<p>{{ $marker }}</p>');
+
         $compiles = 0;
-        $template = '@count<p>{{ $marker }}</p>';
         $requests = [];
 
         for ($request = 0; $request < 20; $request++) {
-            $requests["request-{$request}"] = $template;
+            $requests["request-{$request}"] = "{$request}@include('shared')";
         }
 
         // Twice: a view whose two files are from the same second was compiled for
@@ -262,7 +263,7 @@ class CoroutineBladeCompilerTest extends TestCase
             });
         });
 
-        $this->assertSame('<p>request-7</p>', $results[0]['request-7']);
+        $this->assertSame('7<p>request-7</p>', $results[0]['request-7']);
         $this->assertCount(20, array_unique($results[1]));
         $this->assertSame(1, $compiles);
     }
