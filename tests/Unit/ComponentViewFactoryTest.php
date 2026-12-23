@@ -12,6 +12,7 @@ use Illuminate\View\ViewServiceProvider;
 use Laravel\Octane\Swoole\Coroutine\ComponentViewFactory;
 use Laravel\Octane\Swoole\Coroutine\Context;
 use Laravel\Octane\Swoole\Coroutine\CoroutineApplication;
+use Laravel\Octane\Swoole\Coroutine\CoroutineBladeCompiler;
 use Laravel\Octane\Swoole\Coroutine\RequestScope;
 use Swoole\Coroutine;
 use PHPUnit\Framework\TestCase;
@@ -67,6 +68,17 @@ class ComponentViewFactoryTest extends TestCase
         );
     }
 
+    public function test_a_new_request_puts_it_back_when_the_framework_empties_the_static_last(): void
+    {
+        $base = $this->application();
+        Component::forgetFactory();
+
+        $this->assertSame(
+            ['alice' => 'user=alice', 'bob' => 'user=bob'],
+            $this->renderCardInConcurrentRequests($base),
+        );
+    }
+
     private function renderCardInConcurrentRequests(Application $base): array
     {
         if (! class_exists(Coroutine::class)) {
@@ -113,6 +125,7 @@ class ComponentViewFactoryTest extends TestCase
         $app->instance('files', new Filesystem);
         $app->singleton('events', fn ($app) => new Dispatcher($app));
 
+        CoroutineBladeCompiler::install($app);
         (new ViewServiceProvider($app))->register();
         $app->make('view');
 

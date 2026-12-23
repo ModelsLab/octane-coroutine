@@ -24,14 +24,11 @@ class ComponentViewFactory implements Factory
 
     /**
      * Use this factory in the worker. The framework empties the static property
-     * each time a request ends, so it is set again right after.
+     * each time a request ends, so it is set again right after, and also when a
+     * request creates its own view factory: the framework's callback can run last.
      */
     public static function install(Application $app): void
     {
-        if (! property_exists(Component::class, 'factory')) {
-            return;
-        }
-
         self::set();
 
         $app->terminating(static function (): void {
@@ -39,9 +36,19 @@ class ComponentViewFactory implements Factory
         });
     }
 
-    private static function set(): void
+    public static function set(): void
     {
-        (new ReflectionProperty(Component::class, 'factory'))->setValue(null, new self);
+        static $property = null;
+
+        if ($property === null) {
+            $property = property_exists(Component::class, 'factory')
+                ? new ReflectionProperty(Component::class, 'factory')
+                : false;
+        }
+
+        if ($property !== false && ! $property->getValue() instanceof self) {
+            $property->setValue(null, new self);
+        }
     }
 
     public function exists($view)

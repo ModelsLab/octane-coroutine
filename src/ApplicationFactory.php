@@ -65,6 +65,7 @@ class ApplicationFactory
                     Container::setInstance($bootstrapContainer);
                     \Laravel\Octane\Swoole\Coroutine\Context::set('octane.app', $app);
                     \Laravel\Octane\Swoole\Coroutine\Context::set('octane.current_app', $app);
+                    \Laravel\Octane\Swoole\Coroutine\CoroutineBladeCompiler::install($app);
                 }
 
                 try {
