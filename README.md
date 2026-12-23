@@ -452,6 +452,38 @@ Check worker initialization in your logs:
 tail -f storage/logs/swoole_http.log | grep "Worker"
 ```
 
+### Late Worker Warnings
+
+All requests of a worker share one event loop. A long calculation, or a call
+without a coroutine hook, stops every other request of that worker. When the
+event loop is blocked for 500 ms or more, the worker logs a line like this one,
+at most once a minute:
+
+```
+⚠️ Worker #3 responds late: its event loop was blocked for at least 812 ms (limit 500 ms, CPU 97% in that time). Open requests: 14, ended in that time: 2. Possible cause: GET reports/{report} (1065 ms). Late checks since the last report: 6, worst 812 ms.
+```
+
+- **High CPU and one route:** make that route cheaper or move the work to a queue.
+- **Low CPU and one route:** the route makes a blocking call. Use a client that yields, or a queue.
+- **"No single request ran that long":** the worker has too many requests, or its host has no free CPU. Add workers or CPU.
+
+```bash
+OCTANE_LOAD_WARNING_MS=500   # 0 turns the warning off
+```
+
+A database pool that is full also logs a warning when a request waits 500 ms or
+more for a connection. Raise the `max_connections` of the connection's `pool`
+config, or release connections before slow external calls.
+
+### Stopping and Recycling
+
+On SIGTERM the server stops taking new connections, lets the open requests
+finish (at most `max_wait_time`, 60 seconds), and then ends. Responses sent in
+that time close their connection. `octane:stop` waits 30 seconds and then ends
+the server by force. Give the container a stop grace period that is longer than
+your slowest normal request; Docker's default is 10 seconds. A worker that reaches `--max-requests` leaves as soon as
+its last request is done.
+
 ### Performance Metrics
 
 Monitor your application:

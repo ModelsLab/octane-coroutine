@@ -21,6 +21,10 @@ class DatabasePool
      */
     public const DEFAULT_MAX_LIFETIME = 300.0;
 
+    protected const SLOW_CHECKOUT_SECONDS = 0.5;
+
+    protected const SLOW_CHECKOUT_REPORT_SECONDS = 60.0;
+
     protected Channel $channel;
     protected int $currentConnections = 0;
     protected array $config;
@@ -30,6 +34,8 @@ class DatabasePool
     protected array $idleSince = [];
     protected array $createdAt = [];
     protected array $borrowedSince = [];
+    protected int $slowCheckouts = 0;
+    protected float $slowCheckoutReportedAt = 0.0;
 
     /**
      * Weak references to every connection this pool created and has not
@@ -115,7 +121,9 @@ class DatabasePool
                 $connection = $this->createConnection();
             } else {
                 // Pool is at max; wait for a connection to be released.
+                $waitStartedAt = microtime(true);
                 $connection = $this->channel->pop($waitTimeout);
+                $this->reportSlowCheckout(microtime(true) - $waitStartedAt, $maxConnections);
 
                 if ($connection === false) {
                     throw new \RuntimeException('Connection pool exhausted. Cannot establish new connection before wait_timeout.');
@@ -181,6 +189,37 @@ class DatabasePool
         }
 
         return $connection;
+    }
+
+    /**
+     * Log that requests wait for a connection, at most once a minute per pool.
+     * Until the wait reaches wait_timeout nothing fails, so without this a pool
+     * that is too small only shows as slow requests.
+     */
+    protected function reportSlowCheckout(float $waited, int $maxConnections): void
+    {
+        if ($waited < self::SLOW_CHECKOUT_SECONDS) {
+            return;
+        }
+
+        $this->slowCheckouts++;
+        $now = microtime(true);
+
+        if ($now - $this->slowCheckoutReportedAt < self::SLOW_CHECKOUT_REPORT_SECONDS) {
+            return;
+        }
+
+        error_log(sprintf(
+            '⚠️ DB pool [%s] is full: a request waited %d ms for a connection (max_connections %d per worker, PID %d). Slow waits since the last report: %d.',
+            $this->name,
+            $waited * 1000,
+            $maxConnections,
+            getmypid(),
+            $this->slowCheckouts,
+        ));
+
+        $this->slowCheckoutReportedAt = $now;
+        $this->slowCheckouts = 0;
     }
 
     /**

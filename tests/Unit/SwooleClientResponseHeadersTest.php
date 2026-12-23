@@ -2,11 +2,14 @@
 
 namespace Tests\Unit;
 
+use Laravel\Octane\OctaneResponse;
+use Laravel\Octane\RequestContext;
 use Laravel\Octane\Swoole\SwooleClient;
 use Mockery;
 use Swoole\Http\Response as SwooleResponse;
 use Symfony\Component\HttpFoundation\Cookie;
 use Symfony\Component\HttpFoundation\Response;
+use Symfony\Component\HttpFoundation\StreamedResponse;
 use Tests\TestCase;
 
 /**
@@ -97,5 +100,45 @@ class SwooleClientResponseHeadersTest extends TestCase
 
         $this->assertSame([], $this->sentValues('Set-Cookie'));
         $swoole->shouldHaveReceived('cookie')->twice();
+    }
+
+    public function test_a_response_closes_its_connection_only_when_the_server_stops_before_the_headers(): void
+    {
+        $steps = [];
+
+        foreach (['stopping' => true, 'running' => false, 'stops during the body' => null] as $case => $stopping) {
+            $swoole = $this->swooleResponse();
+            $swoole->shouldReceive('write')->andReturnTrue();
+            $swoole->shouldReceive('end')->andReturnUsing(function () use (&$steps, $case) {
+                return (bool) ($steps[$case][] = 'end');
+            });
+            $body = new StreamedResponse(function () use (&$stopping) {
+                $stopping = true;
+                echo 'data';
+            });
+
+            (new SwooleClient)->respond(new RequestContext([
+                'swooleResponse' => $swoole,
+                'connectionCloser' => function () use (&$stopping, &$steps, $case) {
+                    return $stopping ? function () use (&$steps, $case) {
+                        $steps[$case][] = 'close';
+                    } : null;
+                },
+            ]), new OctaneResponse($body));
+
+            $steps[$case][] = implode(',', $this->sentValues('Connection'));
+        }
+
+        $this->assertSame([
+            'stopping' => ['end', 'close', 'close'],
+            'running' => ['end', ''],
+            'stops during the body' => ['end', ''],
+        ], $steps);
+
+        // Other servers do not have it.
+        $swoole = $this->swooleResponse();
+        $swoole->shouldReceive('end')->once()->andReturnTrue();
+        (new SwooleClient)->respond(new RequestContext(['swooleResponse' => $swoole]), new OctaneResponse(new Response));
+        $this->assertSame([], $this->sentValues('Connection'));
     }
 }
