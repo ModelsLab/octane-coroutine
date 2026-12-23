@@ -9,6 +9,8 @@ use Laravel\Octane\Stream;
 use Laravel\Octane\Swoole\Coroutine\Context;
 use Laravel\Octane\Swoole\Coroutine\CoordinatorManager;
 use Laravel\Octane\Swoole\Coroutine\FacadeCache;
+use Laravel\Octane\Swoole\Coroutine\ModelEventDispatcher;
+use Laravel\Octane\Swoole\Coroutine\MutedModelEventDispatcher;
 use Laravel\Octane\Swoole\SwooleClient;
 use Laravel\Octane\Swoole\SwooleExtension;
 use Laravel\Octane\Swoole\WorkerState;
@@ -59,6 +61,8 @@ class OnWorkerStart
         $this->workerState->workerPid = posix_getpid();
         $this->workerState->worker = $this->bootWorker($server, $workerId);
 
+        ModelEventDispatcher::install();
+
         $this->dispatchServerTickTaskEverySecond($server);
         $this->streamRequestsToConsole($server);
 
@@ -85,6 +89,10 @@ class OnWorkerStart
         try {
             $workerNum = $server->setting['worker_num'] ?? 1;
             $isTaskWorker = $workerId >= $workerNum;
+
+            if (! MutedModelEventDispatcher::replaceNullDispatcher()) {
+                error_log('⚠️ Illuminate\\Events\\NullDispatcher was loaded before the worker started: model events are not isolated per request');
+            }
 
             // Task workers only need a single worker instance, not a pool
             // They handle background tasks (octane-tick) and don't serve HTTP requests

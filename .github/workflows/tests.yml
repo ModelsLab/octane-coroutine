@@ -55,6 +55,8 @@ jobs:
 
       - name: Install dependencies
         run: |
+          # Every Laravel 11 release has an open advisory, and Composer then refuses to install it.
+          if [ "${{ matrix.laravel }}" = "11" ]; then composer config policy.advisories.block false; fi
           composer require "laravel/framework:^${{ matrix.laravel }}.0" --no-interaction --no-update
           composer update --no-interaction --prefer-dist
 

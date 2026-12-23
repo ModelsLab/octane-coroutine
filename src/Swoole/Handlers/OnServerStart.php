@@ -67,7 +67,8 @@ class OnServerStart
 
             Timer::tick($this->timeoutSweepIntervalMs, function () use ($server) {
                 (new EnsureRequestsDontExceedMaxExecutionTime(
-                    $this->extension, $this->timerTable, $this->maxExecutionTime, $server, $this->timeoutFallbackSignal
+                    $this->extension, $this->timerTable, $this->maxExecutionTime, $server, $this->timeoutFallbackSignal,
+                    (int) ceil(2 * $this->timeoutSweepIntervalMs / 1000)
                 ))();
             });
         } else {
