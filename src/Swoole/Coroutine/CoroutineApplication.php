@@ -28,6 +28,28 @@ class CoroutineApplication extends Application
     protected $baseApp;
 
     /**
+     * The resolution state used outside of coroutines.
+     */
+    protected ResolutionStack $processStack;
+
+    /**
+     * The abstracts registered as scoped() on the base application, as keys.
+     *
+     * @var array<string, true>
+     */
+    protected array $scopedAbstracts = [];
+
+    /**
+     * The number of entries in the base application's list that $scopedAbstracts reflects.
+     */
+    protected int $scopedAbstractsRead = 0;
+
+    /**
+     * The number of loaded providers whose resolving callbacks this proxy has copied.
+     */
+    protected int $providersSynced = 0;
+
+    /**
      * Create a new coroutine application instance.
      *
      * @param  \Illuminate\Foundation\Application  $baseApp
@@ -36,7 +58,12 @@ class CoroutineApplication extends Application
     public function __construct(Application $baseApp)
     {
         $this->baseApp = $baseApp;
+        $this->processStack = new ResolutionStack;
         $this->syncResolvingCallbacksFrom($baseApp);
+
+        // Laravel's own methods keep using $this->buildStack and $this->with.
+        // Unset, both are served per coroutine by __get().
+        unset($this->buildStack, $this->with);
 
         // We don't call parent constructor - this is intentional.
         // We act purely as a proxy to the current context's application.
@@ -52,6 +79,7 @@ class CoroutineApplication extends Application
      */
     protected function syncResolvingCallbacksFrom(Application $app): void
     {
+        $this->providersSynced = count($app->loadedProviders);
         $this->globalBeforeResolvingCallbacks = $app->globalBeforeResolvingCallbacks;
         $this->globalResolvingCallbacks = $app->globalResolvingCallbacks;
         $this->globalAfterResolvingCallbacks = $app->globalAfterResolvingCallbacks;
@@ -63,6 +91,13 @@ class CoroutineApplication extends Application
         if (property_exists($app, 'afterResolvingAttributeCallbacks')
             && property_exists($this, 'afterResolvingAttributeCallbacks')) {
             $this->afterResolvingAttributeCallbacks = $app->afterResolvingAttributeCallbacks;
+        }
+
+        // Laravel 13 remembers which callbacks apply to a type.
+        foreach (['beforeResolvingTypes', 'callbacksForTypeCache'] as $cache) {
+            if (property_exists($this, $cache)) {
+                $this->{$cache} = [];
+            }
         }
     }
 
@@ -175,7 +210,9 @@ class CoroutineApplication extends Application
 
         if ($scope instanceof RequestScope && is_string($normalized)) {
             if ($scope->has($normalized)) {
-                return $scope->get($normalized);
+                return isset($this->scopedAbstracts[$normalized]) && $this->needsContextualBuild($normalized, $parameters)
+                    ? $this->resolveScopedInstance($normalized, $scope, $parameters)
+                    : $scope->get($normalized);
             }
 
             $resolved = $scope->resolve($normalized, $this);
@@ -186,6 +223,12 @@ class CoroutineApplication extends Application
 
             if ($scope->hasBinding($normalized)) {
                 return $scope->resolveBinding($normalized, $this, $parameters);
+            }
+
+            $this->registerDeferredProviderOf($normalized);
+
+            if ($this->isScopedAbstract($normalized)) {
+                return $this->resolveScopedInstance($normalized, $scope, $parameters);
             }
 
             if ($parameters === []
@@ -199,7 +242,16 @@ class CoroutineApplication extends Application
                 return $this->buildScopedConcrete($normalized, $parameters);
             }
 
+            // A plain bind() is built anew each time, so build it here: its
+            // factory then receives this proxy and sees the current request,
+            // user and session instead of the worker's base application.
+            if ($this->isTransientBinding($normalized)) {
+                return $this->buildScopedConcrete($normalized, $parameters);
+            }
+
             $abstract = $normalized;
+        } elseif ($context !== null && is_string($normalized) && ($parent = $this->findParentScopeWith($normalized)) !== null) {
+            return $parent->get($normalized);
         }
 
         // Honour contextual bindings while this proxy is mid-build.
@@ -239,16 +291,226 @@ class CoroutineApplication extends Application
     }
 
     /**
-     * Build an unbound concrete through this proxy so nested dependencies
-     * resolve through RequestScope instead of the shared base container.
-     *
-     * @param  mixed  $concrete
-     * @param  array<int|string, mixed>  $parameters
-     * @return mixed
+     * Build a concrete on this proxy, so that its dependencies are resolved for
+     * the current request.
      */
     public function buildScopedConcrete($concrete, array $parameters = [])
     {
-        return parent::make($concrete, $parameters);
+        return $this->resolveForRequest($concrete, $parameters);
+    }
+
+    /**
+     * Resolve on this proxy. Laravel's bind($abstract, Concrete::class) factories
+     * call this for the concrete, which may itself be a shared binding.
+     */
+    protected function resolve($abstract, $parameters = [], $raiseEvents = true)
+    {
+        if ($parameters === [] && is_string($abstract) && $this->hasSharedInstance($this->normalizeAbstract($abstract))) {
+            return $this->make($abstract);
+        }
+
+        return $this->resolveForRequest($abstract, $parameters, $raiseEvents);
+    }
+
+    /**
+     * Build with Laravel's resolver, except for what must not outlive the request.
+     *
+     * Laravel's resolver keeps a shared object in $this->instances. This proxy serves
+     * every request of the worker, so a scoped object in there would reach all of them.
+     */
+    protected function resolveForRequest($abstract, array $parameters = [], bool $raiseEvents = true)
+    {
+        // A deferred provider may have registered callbacks since the last build.
+        if ($this->providersSynced !== count($this->baseApp->loadedProviders)) {
+            $this->syncResolvingCallbacksFrom($this->baseApp);
+        }
+
+        $scope = $this->getRequestScope();
+
+        // isShared() is what registers classes that carry the #[Scoped] attribute.
+        if ($scope instanceof RequestScope
+            && is_string($abstract)
+            && $this->baseApp->isShared($abstract)
+            && $this->isScopedAbstract($abstract)) {
+            return $this->resolveScopedInstance($abstract, $scope, $parameters, $raiseEvents);
+        }
+
+        return parent::resolve($abstract, $parameters, $raiseEvents);
+    }
+
+    /**
+     * Determine if the instance the request already has is not the one asked for.
+     */
+    protected function needsContextualBuild(string $abstract, array $parameters): bool
+    {
+        return $parameters !== []
+            || (! empty($this->buildStack) && $this->getContextualConcrete($abstract) !== null);
+    }
+
+    /**
+     * Find the request that started this coroutine, if it already resolved a scoped() binding.
+     *
+     * A coroutine that a request starts has no scope of its own. Without this it would
+     * use the base application's copy, which is not the object the request works with.
+     */
+    protected function findParentScopeWith(string $abstract): ?RequestScope
+    {
+        if (! isset($this->scopedAbstracts[$abstract])) {
+            return null;
+        }
+
+        for ($cid = Coroutine::getPcid(); $cid > 0; $cid = Coroutine::getPcid($cid)) {
+            $scope = Coroutine::getContext($cid)['octane.request_scope'] ?? null;
+
+            if ($scope instanceof RequestScope) {
+                return $scope->has($abstract) ? $scope : null;
+            }
+        }
+
+        return null;
+    }
+
+    protected function registerDeferredProviderOf(string $abstract): void
+    {
+        if (isset($this->baseApp->deferredServices[$abstract]) && ! isset($this->baseApp->instances[$abstract])) {
+            $this->baseApp->loadDeferredProviderIfNeeded($abstract);
+        }
+    }
+
+    protected function hasSharedInstance(string $abstract): bool
+    {
+        $scope = $this->getRequestScope();
+
+        return $scope instanceof RequestScope
+            && ($scope->has($abstract)
+                || $scope->hasBinding($abstract)
+                || isset($this->baseApp->instances[$abstract])
+                || ($this->baseApp->bindings[$abstract]['shared'] ?? false));
+    }
+
+    /**
+     * Resolve a scoped() binding of the base application once per request.
+     *
+     * The base application is shared by all requests of the worker. Its own copy
+     * would be visible to every request in flight, and be dropped for all of them
+     * as soon as any one of them ends.
+     */
+    protected function resolveScopedInstance(string $abstract, RequestScope $scope, array $parameters, bool $raiseEvents = true)
+    {
+        if ($raiseEvents) {
+            $this->fireBeforeResolvingCallbacks($abstract, $parameters);
+        }
+
+        $concrete = $this->getContextualConcrete($abstract);
+        $needsContextualBuild = $parameters !== [] || $concrete !== null;
+
+        if (! $needsContextualBuild && $scope->has($abstract)) {
+            return $scope->get($abstract);
+        }
+
+        $this->with[] = $parameters;
+
+        try {
+            $concrete ??= $this->getConcrete($abstract);
+
+            $object = $this->isBuildable($concrete, $abstract)
+                ? $this->build($concrete)
+                : $this->make($concrete);
+        } finally {
+            array_pop($this->with);
+        }
+
+        foreach ($this->getExtenders($abstract) as $extender) {
+            $object = $extender($object, $this);
+        }
+
+        if (! $needsContextualBuild) {
+            $scope->set($abstract, $object);
+        }
+
+        if ($raiseEvents) {
+            $this->fireResolvingCallbacks($abstract, $object);
+        }
+
+        return $object;
+    }
+
+    /**
+     * Determine if the abstract is a scoped() binding of the base application that
+     * nothing has replaced since.
+     */
+    protected function isScopedAbstract(string $abstract): bool
+    {
+        if ($this->scopedAbstractsRead !== count($this->baseApp->scopedInstances)) {
+            $this->readScopedAbstracts();
+        }
+
+        return isset($this->scopedAbstracts[$abstract])
+            // Replaced by a later bind().
+            && ($this->baseApp->bindings[$abstract]['shared'] ?? true)
+            // Replaced by instance(): the container never resolved the instance it holds.
+            && (! isset($this->baseApp->instances[$abstract]) || isset($this->baseApp->resolved[$abstract]));
+    }
+
+    /**
+     * Laravel appends to its list on every registration and never removes duplicates.
+     */
+    protected function readScopedAbstracts(): void
+    {
+        $names = array_filter($this->baseApp->scopedInstances, 'is_string');
+        $closures = array_filter($this->baseApp->scopedInstances, fn ($entry) => $entry instanceof Closure);
+
+        // scoped(fn (): Service => ...) lists the closure, and binds its return types to it.
+        foreach ($closures === [] ? [] : $this->baseApp->bindings as $abstract => $binding) {
+            if (in_array($binding['concrete'], $closures, true)) {
+                $names[] = $abstract;
+            }
+        }
+
+        $this->scopedAbstracts = array_fill_keys($names, true);
+        $this->baseApp->scopedInstances = array_keys($this->scopedAbstracts);
+        $this->scopedAbstractsRead = count($this->scopedAbstracts);
+    }
+
+    /**
+     * Determine if the base application registered the abstract with bind().
+     */
+    protected function isTransientBinding(string $abstract): bool
+    {
+        return isset($this->baseApp->bindings[$abstract])
+            && ! $this->baseApp->bindings[$abstract]['shared']
+            && ! isset($this->baseApp->instances[$abstract]);
+    }
+
+    /**
+     * Bindings and extenders always live on the base application.
+     */
+    protected function getConcrete($abstract)
+    {
+        if (is_string($abstract) && isset($this->baseApp->bindings[$abstract])) {
+            return $this->baseApp->bindings[$abstract]['concrete'];
+        }
+
+        return parent::getConcrete($abstract);
+    }
+
+    protected function getExtenders($abstract)
+    {
+        return $this->baseApp->getExtenders($abstract);
+    }
+
+    /**
+     * Laravel 13 returns early when $this->contextual is empty, which it always is on this proxy.
+     */
+    protected function getContextualConcrete($abstract)
+    {
+        foreach ([$abstract, ...($this->baseApp->abstractAliases[$abstract] ?? [])] as $name) {
+            if (! is_null($binding = $this->findInContextualBindings($name))) {
+                return $binding;
+            }
+        }
+
+        return null;
     }
 
     /**
@@ -376,7 +638,7 @@ class CoroutineApplication extends Application
             }
         }
 
-        return $this->baseApp->resolved($normalized);
+        return isset($this->resolved[$normalized]) || $this->baseApp->resolved($normalized);
     }
 
     /**
@@ -724,7 +986,9 @@ class CoroutineApplication extends Application
     public function forgetScopedInstances()
     {
         if (($scope = $this->getRequestScope()) instanceof RequestScope) {
-            $scope->clear();
+            foreach (array_filter($this->baseApp->scopedInstances, 'is_string') as $abstract) {
+                $scope->forget($abstract);
+            }
 
             return;
         }
@@ -1618,7 +1882,9 @@ class CoroutineApplication extends Application
 
     public function currentlyResolving()
     {
-        return $this->getCurrentApp()->currentlyResolving();
+        $stack = $this->buildStack;
+
+        return end($stack) ?: $this->getCurrentApp()->currentlyResolving();
     }
 
     public function environmentFile()
@@ -1955,9 +2221,34 @@ class CoroutineApplication extends Application
      * @param  string  $key
      * @return mixed
      */
-    public function __get($key)
+    public function &__get($key)
     {
-        return $this->getCurrentApp()->$key;
+        if ($key === 'buildStack' || $key === 'with') {
+            return $this->resolutionStack()->{$key};
+        }
+
+        $value = $this->getCurrentApp()->$key;
+
+        return $value;
+    }
+
+    /**
+     * Without this, empty($this->buildStack) is true whatever the stack holds.
+     */
+    public function __isset($key)
+    {
+        return $key === 'buildStack' || $key === 'with';
+    }
+
+    protected function resolutionStack(): ResolutionStack
+    {
+        $context = Coroutine::getContext();
+
+        if ($context === null) {
+            return $this->processStack;
+        }
+
+        return $context[ResolutionStack::CONTEXT_KEY] ??= new ResolutionStack;
     }
 
     /**

@@ -1250,7 +1250,12 @@ class RequestScope
      */
     protected function createHttpKernel(Application $sandbox)
     {
-        $kernel = clone $this->app->make(\Illuminate\Contracts\Http\Kernel::class);
+        $base = $this->app->make(\Illuminate\Contracts\Http\Kernel::class);
+
+        // An application's own kernel may override termination; leave it alone.
+        $kernel = $base::class === \Illuminate\Foundation\Http\Kernel::class
+            ? HttpKernel::fromKernel($base)
+            : clone $base;
 
         if (method_exists($kernel, 'setApplication')) {
             $kernel->setApplication($sandbox);

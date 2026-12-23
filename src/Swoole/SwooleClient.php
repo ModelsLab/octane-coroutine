@@ -11,6 +11,7 @@ use Laravel\Octane\MimeType;
 use Laravel\Octane\Octane;
 use Laravel\Octane\OctaneResponse;
 use Laravel\Octane\RequestContext;
+use Laravel\Octane\Swoole\Timeouts\RequestDeadline;
 use ReflectionClass;
 use Swoole\Http\Response as SwooleResponse;
 use Symfony\Component\HttpFoundation\BinaryFileResponse;
@@ -149,8 +150,16 @@ class SwooleClient implements Client, ServesStaticFiles
      */
     public function respond(RequestContext $context, OctaneResponse $octaneResponse): void
     {
+        $deadline = RequestDeadline::current();
+
+        // The timeout sweep already answered this request.
+        if ($deadline?->expired) {
+            return;
+        }
+
         $this->sendResponseHeaders($octaneResponse->response, $context->swooleResponse);
-        $this->sendResponseContent($octaneResponse, $context->swooleResponse);
+        $this->sendResponseContent($octaneResponse, $context->swooleResponse, $deadline);
+        $deadline?->responseSent();
     }
 
     /**
@@ -218,9 +227,11 @@ class SwooleClient implements Client, ServesStaticFiles
      * @param  \Laravel\Octane\OctaneResponse  $response
      * @param  \Swoole\Http\Response  $response
      */
-    protected function sendResponseContent(OctaneResponse $octaneResponse, SwooleResponse $swooleResponse): void
+    protected function sendResponseContent(OctaneResponse $octaneResponse, SwooleResponse $swooleResponse, ?RequestDeadline $deadline = null): void
     {
         if ($octaneResponse->response instanceof BinaryFileResponse) {
+            $deadline?->touch();
+
             $swooleResponse->sendfile(
                 $octaneResponse->response->getFile()->getPathname(),
                 (new ReflectionClass(BinaryFileResponse::class))->getProperty('offset')->getValue($octaneResponse->response)
@@ -230,12 +241,16 @@ class SwooleClient implements Client, ServesStaticFiles
         }
 
         if ($octaneResponse->outputBuffer) {
+            $deadline?->touch();
+
             $swooleResponse->write($octaneResponse->outputBuffer);
         }
 
         if ($octaneResponse->response instanceof StreamedResponse) {
-            ob_start(function ($data) use ($swooleResponse) {
-                if (strlen($data) > 0) {
+            ob_start(function ($data) use ($swooleResponse, $deadline) {
+                if (strlen($data) > 0 && ! $deadline?->expired) {
+                    $deadline?->touch();
+
                     $swooleResponse->write($data);
                 }
 
@@ -246,12 +261,16 @@ class SwooleClient implements Client, ServesStaticFiles
 
             ob_end_clean();
 
-            $swooleResponse->end();
+            if (! $deadline?->expired) {
+                $swooleResponse->end();
+            }
 
             return;
         }
 
         $content = $octaneResponse->response->getContent();
+
+        $deadline?->touch();
 
         if (($length = strlen($content)) === 0) {
             $swooleResponse->end();
@@ -266,10 +285,18 @@ class SwooleClient implements Client, ServesStaticFiles
         }
 
         for ($offset = 0; $offset < $length; $offset += $this->chunkSize) {
+            if ($deadline?->expired) {
+                return;
+            }
+
+            $deadline?->touch();
+
             $swooleResponse->write(substr($content, $offset, $this->chunkSize));
         }
 
-        $swooleResponse->end();
+        if (! $deadline?->expired) {
+            $swooleResponse->end();
+        }
     }
 
     /**
@@ -277,6 +304,10 @@ class SwooleClient implements Client, ServesStaticFiles
      */
     public function error(Throwable $e, Application $app, Request $request, RequestContext $context): void
     {
+        if (RequestDeadline::current()?->expired) {
+            return;
+        }
+
         $context->swooleResponse->header('Status', '500 Internal Server Error');
         $context->swooleResponse->header('Content-Type', 'text/plain');
 

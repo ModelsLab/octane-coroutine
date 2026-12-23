@@ -8,6 +8,7 @@ use Laravel\Octane\Swoole\Handlers\OnWorkerStart;
 use Laravel\Octane\Swoole\Handlers\OnWorkerStop;
 use Laravel\Octane\Swoole\ServerStateFile;
 use Laravel\Octane\Swoole\SwooleExtension;
+use Laravel\Octane\Swoole\Timeouts\RequestDeadlines;
 use Laravel\Octane\Swoole\WorkerState;
 use Laravel\Octane\Swoole\Coroutine\Context;
 use Laravel\Octane\Swoole\Coroutine\Monitor;
@@ -141,18 +142,17 @@ $server->on('request', function ($request, $response) use ($server, $workerState
 
     Monitor::registerRequestCoroutine($cid);
 
-    if ($workerState->timerTable) {
-        $cid = Coroutine::getCid();
-        $setResult = $workerState->timerTable->set($cid, [
-            'worker_pid' => $workerState->workerPid,
-            'time' => time(),
-            'fd' => $request->fd,
-        ]);
+    $deadlines = $workerState->deadlines ??= new RequestDeadlines(
+        $server,
+        (int) $workerState->workerId,
+        (int) $workerState->workerPid,
+        (int) ($serverState['octaneConfig']['max_execution_time'] ?? 0),
+        max(1000, (int) ($serverState['octaneConfig']['swoole']['timeout_sweep_interval_ms'] ?? 5000)),
+        $workerState->timerTable,
+        filter_var($serverState['octaneConfig']['swoole']['cancel_timed_out_requests'] ?? false, FILTER_VALIDATE_BOOL),
+    );
 
-        if (!$setResult) {
-            error_log("⚠️ Timer table full! Could not track coroutine #{$cid}. Consider increasing max_timer_table_size.");
-        }
-    }
+    $deadline = $deadlines->start($cid, $response, (int) $request->fd);
 
     try {
         $worker->handle(...$worker->getClient()->marshalRequest(new RequestContext([
@@ -167,7 +167,7 @@ $server->on('request', function ($request, $response) use ($server, $workerState
         error_log("   File: {$e->getFile()}:{$e->getLine()}");
         
         // Send 500 error response if not already sent
-        if (!$response->isWritable()) {
+        if ($deadline->expired || !$response->isWritable()) {
             error_log("   Response already sent, cannot send error response");
         } else {
             try {
@@ -190,9 +190,7 @@ $server->on('request', function ($request, $response) use ($server, $workerState
     } finally {
         $cid = Coroutine::getCid();
 
-        if ($workerState->timerTable) {
-            $workerState->timerTable->del($cid);
-        }
+        $deadlines->finish($cid);
 
         Monitor::unregisterRequestCoroutine($cid);
 

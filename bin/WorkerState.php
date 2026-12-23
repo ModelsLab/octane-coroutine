@@ -20,6 +20,8 @@ class WorkerState
 
     public $timerTable;
 
+    public $deadlines;
+
     public $cacheTable;
 
     public $tables = [];

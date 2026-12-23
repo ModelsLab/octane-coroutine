@@ -293,13 +293,28 @@ return [
         | Request Timeout Fallback Signal
         |--------------------------------------------------------------------------
         |
-        | If coroutine cancellation fails after max_execution_time, prefer
-        | SIGTERM so Swoole can recycle the worker gracefully. Set to SIGKILL
-        | only when a deployment intentionally wants the old hard-kill behavior.
+        | Every worker ends its own overdue requests. When a worker's event loop
+        | is blocked it cannot, so the master answers those clients and sends the
+        | worker this signal. SIGTERM lets Swoole recycle the worker gracefully
+        | once it is unblocked; only SIGKILL ends a worker in an endless loop.
         |
         */
 
         'timeout_fallback_signal' => env('OCTANE_TIMEOUT_FALLBACK_SIGNAL', 'SIGTERM'),
+
+        /*
+        |--------------------------------------------------------------------------
+        | Cancel Timed Out Requests
+        |--------------------------------------------------------------------------
+        |
+        | A request that exceeds max_execution_time always gets a 408. By default
+        | its code still runs to the end, so work that was already paid for (an
+        | upstream API call, a queued write) is recorded. Enable this to throw a
+        | Swoole\Coroutine\CanceledException into the request instead.
+        |
+        */
+
+        'cancel_timed_out_requests' => env('OCTANE_CANCEL_TIMED_OUT_REQUESTS', false),
     ],
 
     /*
@@ -359,6 +374,9 @@ return [
     | The following setting configures the maximum execution time for requests
     | being handled by Octane. You may set this value to 0 to indicate that
     | there isn't a specific time limit on Octane request execution time.
+    |
+    | With Swoole, the limit applies until a response starts. A streamed
+    | response is then only ended after this many seconds without a chunk.
     |
     */
 
