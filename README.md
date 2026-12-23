@@ -484,6 +484,34 @@ the server by force. Give the container a stop grace period that is longer than
 your slowest normal request; Docker's default is 10 seconds. A worker that reaches `--max-requests` leaves as soon as
 its last request is done.
 
+With Supervisor and nginx in the same container, the start script must pass the
+signal on: bash as the first process ignores SIGTERM, and Docker then ends the
+container by force. Stop nginx together with Octane, not after it, so that an open
+connection does not get a 502 in between:
+
+```bash
+/usr/bin/supervisord -c /etc/supervisor/conf.d/supervisord.conf &
+SUPERVISOR_PID=$!
+
+stop_gracefully() {
+    kill -TERM "$SUPERVISOR_PID" 2>/dev/null
+    kill -QUIT "$(cat /run/nginx.pid)" 2>/dev/null
+}
+trap stop_gracefully TERM INT
+
+while kill -0 "$SUPERVISOR_PID" 2>/dev/null; do wait "$SUPERVISOR_PID"; done
+```
+
+Give `[program:nginx]` `stopsignal=QUIT`, and give `[program:octane]`
+`killasgroup=true` and a `stopwaitsecs` of about 60.
+
+### Sentry
+
+Set `tracing.views` to `false` in `config/sentry.php`. Sentry adds a `composing: *`
+listener each time the Blade engine is resolved, which is once per request here, so
+a worker renders slower the longer it runs. Copy the whole `tracing` array from the
+package: a partial one removes its other defaults.
+
 ### Performance Metrics
 
 Monitor your application:
