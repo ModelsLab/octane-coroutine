@@ -1627,7 +1627,11 @@ class CoroutineApplication extends Application
      */
     public function terminate()
     {
-        $this->getCurrentApp()->terminate();
+        try {
+            $this->getCurrentApp()->terminate();
+        } finally {
+            ComponentViewFactory::set();
+        }
 
         $scope = $this->getRequestScope();
 

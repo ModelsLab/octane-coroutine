@@ -1642,6 +1642,8 @@ class RequestScope
         $view->share('app', $sandbox);
         $view->flushState();
 
+        ComponentViewFactory::set();
+
         return $view;
     }
 
