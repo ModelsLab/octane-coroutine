@@ -315,6 +315,20 @@ return [
         */
 
         'cancel_timed_out_requests' => env('OCTANE_CANCEL_TIMED_OUT_REQUESTS', false),
+
+        /*
+        |--------------------------------------------------------------------------
+        | Late Worker Warning
+        |--------------------------------------------------------------------------
+        |
+        | All requests of a worker share one event loop. When something blocks it
+        | for this many milliseconds, the worker logs a warning with the open
+        | requests and the routes that can be the cause, at most once a minute.
+        | Set this to 0 to turn the warning off.
+        |
+        */
+
+        'load_warning_ms' => env('OCTANE_LOAD_WARNING_MS', 500),
     ],
 
     /*

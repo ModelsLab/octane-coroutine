@@ -41,6 +41,42 @@ class DatabasePoolTest extends TestCase
         $this->assertGreaterThan(0, $defaultConfig['release_timeout']);
     }
 
+    public function test_waiting_for_a_full_pool_is_logged_once_with_the_pool_name(): void
+    {
+        $log = tempnam(sys_get_temp_dir(), 'pool');
+        $previous = ini_set('error_log', $log);
+
+        try {
+            \Swoole\Coroutine\run(function () {
+                $pool = new DatabasePool([
+                    'min_connections' => 0,
+                    'max_connections' => 1,
+                    'wait_timeout' => 0.55,
+                ], [], 'reports', Mockery::mock(ConnectionFactory::class));
+                $this->setPoolCurrentConnections($pool, 1);
+
+                foreach (range(1, 2) as $_) {
+                    try {
+                        $pool->get();
+                    } catch (\RuntimeException) {
+                    }
+                }
+
+                (new ReflectionMethod($pool, 'reportSlowCheckout'))->invoke($pool, 0.49, 1);
+                \Swoole\Timer::clearAll();
+            });
+
+            $lines = array_values(array_filter(explode("\n", file_get_contents($log)), fn ($line) => str_contains($line, 'is full')));
+        } finally {
+            ini_set('error_log', (string) $previous);
+            unlink($log);
+        }
+
+        $this->assertCount(1, $lines);
+        $this->assertStringContainsString('DB pool [reports] is full', $lines[0]);
+        $this->assertStringContainsString('max_connections 1 per worker', $lines[0]);
+    }
+
     public function test_connection_reset_includes_transaction_rollback()
     {
         // This test verifies the logic that should be applied

@@ -22,6 +22,8 @@ class WorkerState
 
     public $deadlines;
 
+    public $load;
+
     public $cacheTable;
 
     public $tables = [];

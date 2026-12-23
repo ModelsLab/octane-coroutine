@@ -4,6 +4,7 @@ namespace Laravel\Octane\Swoole;
 
 use Laravel\Octane\Contracts\ServerProcessInspector as ServerProcessInspectorContract;
 use Laravel\Octane\Exec;
+use Swoole\Coroutine;
 
 class ServerProcessInspector implements ServerProcessInspectorContract
 {
@@ -66,26 +67,25 @@ class ServerProcessInspector implements ServerProcessInspectorContract
         $processIds = $this->processIds($masterProcessId, $managerProcessId);
         $masterProcessId = (int) $masterProcessId;
 
-        foreach ($processIds as $processId) {
-            $this->dispatcher->signal($processId, SIGTERM);
-        }
-
-        $nonMasterProcessIds = array_values(array_filter(
-            $processIds,
-            fn (int $processId) => $processId !== $masterProcessId
-        ));
-
-        if ($this->waitForProcessesToStop($nonMasterProcessIds, $this->gracefulShutdownSeconds)
-            && (! $masterProcessId || ! $this->dispatcher->canCommunicateWith($masterProcessId))) {
-            return true;
-        }
-
+        // The master stops the others itself, after the open requests have
+        // their responses. A signal to the manager or the workers in that time
+        // makes it lose count of those requests and close their connections.
         if ($masterProcessId && $this->dispatcher->canCommunicateWith($masterProcessId)) {
-            $this->dispatcher->signal($masterProcessId, SIGINT);
+            $this->dispatcher->signal($masterProcessId, SIGTERM);
 
-            if ($this->waitForProcessesToStop($this->processIds($masterProcessId, $managerProcessId), min(5, $this->gracefulShutdownSeconds))) {
+            if ($this->waitForProcessesToStop($processIds, $this->gracefulShutdownSeconds)) {
                 return true;
             }
+        }
+
+        foreach ($this->processIds($masterProcessId, $managerProcessId) as $processId) {
+            if ($this->dispatcher->canCommunicateWith($processId)) {
+                $this->dispatcher->signal($processId, $processId === $masterProcessId ? SIGINT : SIGTERM);
+            }
+        }
+
+        if ($this->waitForProcessesToStop($processIds, min(5, $this->gracefulShutdownSeconds))) {
+            return true;
         }
 
         foreach ($this->processIds($masterProcessId, $managerProcessId) as $processId) {
@@ -135,7 +135,8 @@ class ServerProcessInspector implements ServerProcessInspectorContract
         do {
             $running = array_filter(
                 $processIds,
-                fn (int $processId) => $this->dispatcher->canCommunicateWith($processId)
+                fn (int $processId) => ! $this->hasEndedAsChild($processId)
+                    && $this->dispatcher->canCommunicateWith($processId)
             );
 
             if ($running === []) {
@@ -150,5 +151,17 @@ class ServerProcessInspector implements ServerProcessInspectorContract
         } while (microtime(true) < $deadline);
 
         return false;
+    }
+
+    /**
+     * "octane:start" is the parent of the master. A child that has ended still
+     * answers to signals until its parent collects it.
+     */
+    protected function hasEndedAsChild(int $processId): bool
+    {
+        // Swoole refuses this call inside a coroutine.
+        return function_exists('pcntl_waitpid')
+            && (! class_exists(Coroutine::class, false) || Coroutine::getCid() < 0)
+            && pcntl_waitpid($processId, $status, WNOHANG) === $processId;
     }
 }

@@ -2,8 +2,10 @@
 <?php
 
 use Laravel\Octane\RequestContext;
+use Laravel\Octane\Swoole\Handlers\OnBeforeShutdown;
 use Laravel\Octane\Swoole\Handlers\OnManagerStart;
 use Laravel\Octane\Swoole\Handlers\OnServerStart;
+use Laravel\Octane\Swoole\Handlers\OnWorkerExit;
 use Laravel\Octane\Swoole\Handlers\OnWorkerStart;
 use Laravel\Octane\Swoole\Handlers\OnWorkerStop;
 use Laravel\Octane\Swoole\ServerStateFile;
@@ -12,6 +14,7 @@ use Laravel\Octane\Swoole\Timeouts\RequestDeadlines;
 use Laravel\Octane\Swoole\WorkerState;
 use Laravel\Octane\Swoole\Coroutine\Context;
 use Laravel\Octane\Swoole\Coroutine\Monitor;
+use Laravel\Octane\Swoole\Coroutine\WorkerLoad;
 use Swoole\Coroutine;
 use Swoole\Http\Server;
 use Swoole\Timer;
@@ -154,6 +157,17 @@ $server->on('request', function ($request, $response) use ($server, $workerState
 
     $deadline = $deadlines->start($cid, $response, (int) $request->fd);
 
+    if ($workerState->load === null) {
+        $workerState->load = $load = new WorkerLoad(
+            (int) $workerState->workerId,
+            (int) ($serverState['octaneConfig']['swoole']['load_warning_ms'] ?? 500),
+        );
+
+        $worker->onRequestHandled(fn ($handled) => $load->label((int) Coroutine::getCid(), $handled));
+    }
+
+    $workerState->load->start($cid);
+
     try {
         $worker->handle(...$worker->getClient()->marshalRequest(new RequestContext([
             'swooleRequest' => $request,
@@ -191,6 +205,7 @@ $server->on('request', function ($request, $response) use ($server, $workerState
         $cid = Coroutine::getCid();
 
         $deadlines->finish($cid);
+        $workerState->load->finish($cid);
 
         Monitor::unregisterRequestCoroutine($cid);
 
@@ -230,6 +245,12 @@ $server->on('finish', fn (Server $server, int $taskId, $result) => $result);
 | will be dispatched by the worker so the developer can take action.
 |
 */
+
+$server->on('beforeshutdown', fn (Server $server) => (new OnBeforeShutdown(
+    (float) ($server->setting['max_wait_time'] ?? 60)
+))($server));
+
+$server->on('workerexit', fn () => (new OnWorkerExit)());
 
 $server->on('workerstop', function ($server, $workerId) use ($workerState, $serverState) {
     // Use the new graceful shutdown handler
