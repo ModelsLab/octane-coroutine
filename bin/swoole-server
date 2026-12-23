@@ -178,13 +178,10 @@ $server->on('request', function ($request, $response) use ($server, $workerState
     $workerState->load->start($cid);
 
     try {
-        if ($openRequests->stopping()) {
-            $response->header('Connection', 'close');
-        }
-
         $worker->handle(...$worker->getClient()->marshalRequest(new RequestContext([
             'swooleRequest' => $request,
             'swooleResponse' => $response,
+            'connectionCloser' => fn (): ?Closure => $openRequests->stopping() ? fn () => $server->close($request->fd) : null,
             'publicPath' => $serverState['publicPath'],
             'octaneConfig' => $serverState['octaneConfig'],
         ])));
@@ -221,11 +218,6 @@ $server->on('request', function ($request, $response) use ($server, $workerState
         $workerState->load->finish($cid);
 
         Monitor::unregisterRequestCoroutine($cid);
-
-        // The header alone leaves it to the client. The response goes out first.
-        if ($openRequests->stopping()) {
-            $server->close($request->fd);
-        }
 
         $openRequests->finished();
 

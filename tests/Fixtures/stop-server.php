@@ -51,14 +51,15 @@ $server->on('request', function ($request, $response) use ($server, $openRequest
     $openRequests->started();
     Monitor::registerRequestCoroutine($cid = Coroutine::getCid());
     Coroutine::sleep((float) ($request->get['wait'] ?? 0.001));
-    if ($openRequests->stopping()) {
+    // The same order as SwooleClient::respond().
+    if ($closes = $openRequests->stopping()) {
         $response->header('Connection', 'close');
     }
     $response->end(str_repeat('x', (int) ($request->get['bytes'] ?? 0)).'done');
-    Monitor::unregisterRequestCoroutine($cid);
-    if ($openRequests->stopping()) {
+    if ($closes) {
         $server->close($request->fd);
     }
+    Monitor::unregisterRequestCoroutine($cid);
     $openRequests->finished();
 });
 $server->start();

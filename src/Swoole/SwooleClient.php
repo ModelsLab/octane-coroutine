@@ -158,8 +158,19 @@ class SwooleClient implements Client, ServesStaticFiles
         }
 
         $this->sendResponseHeaders($octaneResponse->response, $context->swooleResponse);
+
+        // While the server stops, a client must not send its next request on this
+        // connection. Decided once: closing a connection that was not announced as
+        // closed would cut a request that the client has already sent.
+        if ($close = isset($context['connectionCloser']) ? $context['connectionCloser']() : null) {
+            $context->swooleResponse->header('Connection', 'close');
+        }
+
         $this->sendResponseContent($octaneResponse, $context->swooleResponse, $deadline);
         $deadline?->responseSent();
+
+        // Swoole itself leaves the close to the client, also with that header.
+        $close && $close();
     }
 
     /**
