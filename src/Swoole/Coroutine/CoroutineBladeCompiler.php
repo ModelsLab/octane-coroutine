@@ -22,14 +22,14 @@ use Swoole\Coroutine\Channel;
  *
  * The compiler stays one object per worker, because packages keep a reference
  * to it from boot (Livewire's directives read getPath() from theirs). Rendering
- * a compiled view does not come here, so nothing waits after the first render.
+ * a compiled view does not come here, so only new views wait for each other.
  */
 class CoroutineBladeCompiler extends BladeCompiler
 {
     /**
-     * How long to wait for the view another coroutine is compiling. After that
-     * a copy of the compiler is used, so that a coroutine that waits for its
-     * child in the middle of a compile cannot block the child forever.
+     * How long one compile can take before the others stop waiting for it and use
+     * a copy of the compiler. A coroutine that waits for its child in the middle
+     * of a compile would block the child forever otherwise.
      */
     protected static float $waitSeconds = 5.0;
 
@@ -38,6 +38,12 @@ class CoroutineBladeCompiler extends BladeCompiler
 
     /** The coroutine that compiles now. */
     private ?int $owner = null;
+
+    /** The number of finished compiles. */
+    private int $finished = 0;
+
+    /** @var array<int, string> The echo format of each coroutine that renders a mail. */
+    private array $echoFormats = [];
 
     /**
      * Use this compiler in the application. Call it before the providers are
@@ -58,12 +64,13 @@ class CoroutineBladeCompiler extends BladeCompiler
             return $compiler;
         }
 
-        $state = Closure::bind(fn (): array => get_object_vars($this), $compiler, BladeCompiler::class)();
         $instance = (new ReflectionClass(self::class))->newInstanceWithoutConstructor();
 
-        foreach ($state as $property => $value) {
-            $instance->{$property} = $value;
-        }
+        Closure::bind(function () use ($instance): void {
+            foreach (get_object_vars($this) as $property => $value) {
+                $instance->{$property} = $value;
+            }
+        }, $compiler, BladeCompiler::class)();
 
         if ($instance->files::class === Filesystem::class) {
             $instance->files = new CompiledViewFiles;
@@ -82,7 +89,12 @@ class CoroutineBladeCompiler extends BladeCompiler
     {
         $path = $path ?: $this->getPath();
 
-        $this->alone(static fn (self $compiler) => $compiler->compileFile($path));
+        $this->alone(static function (self $compiler, bool $waited) use ($path): void {
+            // The requests that wait often need the same view: compile it once.
+            if (! $waited || $compiler->isExpired($path)) {
+                $compiler->compileFile($path);
+            }
+        });
     }
 
     /**
@@ -93,7 +105,60 @@ class CoroutineBladeCompiler extends BladeCompiler
      */
     public function compileString($value)
     {
-        return $this->alone(static fn (self $compiler): string => $compiler->compileContents($value));
+        return $this->alone(static fn (self $compiler) => $compiler->compileContents($value));
+    }
+
+    /**
+     * Render with another echo format, as mails do.
+     *
+     * The framework changes the format on the compiler until the callback ends.
+     * Another request that renders in that time used it too.
+     *
+     * @param  string  $format
+     * @return string
+     */
+    public function usingEchoFormat($format, callable $callback)
+    {
+        $coroutine = Coroutine::getCid();
+
+        if ($coroutine < 0) {
+            return parent::usingEchoFormat($format, $callback);
+        }
+
+        $previous = $this->echoFormats[$coroutine] ?? null;
+        $this->echoFormats[$coroutine] = $format;
+
+        try {
+            return $callback();
+        } finally {
+            if ($previous === null) {
+                unset($this->echoFormats[$coroutine]);
+            } else {
+                $this->echoFormats[$coroutine] = $previous;
+            }
+        }
+    }
+
+    /**
+     * Get the path to the compiled version of a view.
+     *
+     * @param  string  $path
+     * @return string
+     */
+    public function getCompiledPath($path)
+    {
+        return $this->withOwnEchoFormat(fn () => parent::getCompiledPath($path));
+    }
+
+    /**
+     * Compile the "regular" echo statements.
+     *
+     * @param  string  $value
+     * @return string
+     */
+    protected function compileRegularEchos($value)
+    {
+        return $this->withOwnEchoFormat(fn () => parent::compileRegularEchos($value));
     }
 
     public function __clone()
@@ -103,16 +168,35 @@ class CoroutineBladeCompiler extends BladeCompiler
     }
 
     /**
+     * Run the callback, which must not yield, with this coroutine's echo format.
+     */
+    private function withOwnEchoFormat(Closure $callback): mixed
+    {
+        if ($this->echoFormats === [] || ! isset($this->echoFormats[$coroutine = Coroutine::getCid()])) {
+            return $callback();
+        }
+
+        $shared = $this->echoFormat;
+        $this->echoFormat = $this->echoFormats[$coroutine];
+
+        try {
+            return $callback();
+        } finally {
+            $this->echoFormat = $shared;
+        }
+    }
+
+    /**
      * Run the callback while no other coroutine compiles.
      *
-     * @param  Closure(self): mixed  $compile
+     * @param  Closure(self, bool): mixed  $compile  gets the compiler to use, and whether it had to wait
      */
     private function alone(Closure $compile): mixed
     {
         $coroutine = Coroutine::getCid();
 
         if ($coroutine < 0 || $coroutine === $this->owner) {
-            return $compile($this);
+            return $compile($this, false);
         }
 
         if ($this->free === null) {
@@ -120,26 +204,56 @@ class CoroutineBladeCompiler extends BladeCompiler
             $this->free->push(true);
         }
 
-        if ($this->free->pop(static::$waitSeconds) === false) {
-            return $compile(clone $this);
+        $waits = $this->free->isEmpty();
+
+        do {
+            $finished = $this->finished;
+            $isFree = $this->free->pop(static::$waitSeconds);
+        } while (! $isFree && $finished !== $this->finished);
+
+        if (! $isFree) {
+            return $compile(clone $this, true);
         }
 
         $this->owner = $coroutine;
 
         try {
-            return $compile($this);
+            return $compile($this, $waits);
         } finally {
             $this->owner = null;
+            $this->finished++;
             $this->free->push(true);
         }
     }
 
-    private function compileFile(?string $path): void
+    /**
+     * @param  string|null  $path
+     */
+    private function compileFile($path): void
     {
         parent::compile($path);
+
+        if (! $path || $this->cachePath === null) {
+            return;
+        }
+
+        // A view counts as expired while its compiled file is not newer than its
+        // source, and an unchanged compiled file is not written again. An inline
+        // view gets both files in the same second, so without this every request
+        // compiles it. Laravel 13 does the same.
+        $compiled = $this->getCompiledPath($path);
+        $modified = $this->files->lastModified($path);
+
+        if ($this->files->exists($compiled) && $modified >= $this->files->lastModified($compiled)) {
+            @touch($compiled, $modified + 1);
+        }
     }
 
-    private function compileContents(string $value): string
+    /**
+     * @param  string  $value
+     * @return string
+     */
+    private function compileContents($value)
     {
         return parent::compileString($value);
     }

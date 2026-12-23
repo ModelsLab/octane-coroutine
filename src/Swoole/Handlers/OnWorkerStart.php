@@ -174,7 +174,7 @@ class OnWorkerStart
         FacadeCache::disable();
 
         $this->prepareCoroutineApplicationForWorkerBoot($baseApp, $coroutineApp);
-        ComponentViewFactory::install($baseApp);
+        ComponentViewFactory::set();
 
         Context::set('octane.worker_id', $workerId);
         Context::set('octane.worker_pid', $this->workerState->workerPid);

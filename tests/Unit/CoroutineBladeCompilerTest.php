@@ -20,6 +20,8 @@ use Laravel\Octane\Swoole\Coroutine\CoroutineApplication;
 use Laravel\Octane\Swoole\Coroutine\CoroutineBladeCompiler;
 use Laravel\Octane\Swoole\Coroutine\RequestScope;
 use PHPUnit\Framework\TestCase;
+use ReflectionMethod;
+use ReflectionObject;
 use ReflectionProperty;
 use RuntimeException;
 use Swoole\Coroutine;
@@ -102,6 +104,10 @@ class CoroutineBladeCompilerTest extends TestCase
         $this->assertInstanceOf(CoroutineBladeCompiler::class, $factory->seenByProvider);
         $this->assertSame($factory->seenByProvider, $app->make('blade.compiler'));
         $this->assertArrayHasKey('dynamic-component', $app->make('blade.compiler')->getClassComponentAliases());
+
+        foreach ((new ReflectionObject($factory->seenByProvider))->getProperties() as $property) {
+            $this->assertTrue($property->isDefault(), "\${$property->getName()} is a dynamic property.");
+        }
     }
 
     public function test_concurrent_requests_compiling_different_inline_views_keep_their_own_compiled_code(): void
@@ -236,6 +242,95 @@ class CoroutineBladeCompilerTest extends TestCase
         $this->assertLessThan(0.9, $waited, 'The copy waited again.');
     }
 
+    public function test_a_view_is_compiled_once_for_all_requests_that_wait_for_it(): void
+    {
+        $compiles = 0;
+        $template = '@count<p>{{ $marker }}</p>';
+        $requests = [];
+
+        for ($request = 0; $request < 20; $request++) {
+            $requests["request-{$request}"] = $template;
+        }
+
+        // Twice: a view whose two files are from the same second was compiled for
+        // every request, also when nothing was new.
+        $results = $this->renderInConcurrentRequests([$requests, $requests], function (Application $app) use (&$compiles): void {
+            $app->make('blade.compiler')->directive('count', function () use (&$compiles): string {
+                $compiles++;
+
+                return '';
+            });
+        });
+
+        $this->assertSame('<p>request-7</p>', $results[0]['request-7']);
+        $this->assertCount(20, array_unique($results[1]));
+        $this->assertSame(1, $compiles);
+    }
+
+    public function test_a_long_queue_of_new_views_still_uses_the_one_compiler(): void
+    {
+        $wait = new ReflectionProperty(CoroutineBladeCompiler::class, 'waitSeconds');
+        $previousWait = $wait->getValue();
+        $wait->setValue(null, 0.05);
+        $templates = $expected = [];
+
+        for ($view = 0; $view < 30; $view++) {
+            $templates["view-{$view}"] = "<i>{$view}</i>@viewpath";
+            $expected["view-{$view}"] = "<i>{$view}</i>".hash('xxh128', $templates["view-{$view}"]);
+        }
+
+        try {
+            $results = $this->renderInConcurrentRequests([$templates], function (Application $app): void {
+                $compiler = $app->make('blade.compiler');
+                $compiler->directive('viewpath', function () use ($compiler): string {
+                    Coroutine::sleep(0.01);
+
+                    return basename((string) $compiler->getPath(), '.blade.php');
+                });
+            });
+        } finally {
+            $wait->setValue(null, $previousWait);
+        }
+
+        ksort($expected);
+        ksort($results[0]);
+
+        $this->assertSame($expected, $results[0]);
+    }
+
+    public function test_the_echo_format_of_a_mail_stays_in_its_own_request(): void
+    {
+        $compiler = $this->applicationWithViews()->make('blade.compiler');
+        $path = $this->directory.'/views/page.blade.php';
+        $seen = [];
+
+        Coroutine\run(function () use ($compiler, $path, &$seen): void {
+            Coroutine::create(function () use ($compiler, $path, &$seen): void {
+                $compiler->usingEchoFormat('mail(%s)', function () use ($compiler, $path, &$seen): void {
+                    Coroutine::sleep(0.01);
+                    $seen['mail'] = [$compiler->compileString('{{ $x }}'), $compiler->getCompiledPath($path)];
+                    $seen['nested'] = $compiler->usingEchoFormat('other(%s)', fn () => $compiler->compileString('{{ $x }}'));
+                    $seen['mail again'] = $compiler->compileString('{{ $x }}');
+                });
+            });
+            Coroutine::create(function () use ($compiler, $path, &$seen): void {
+                $seen['page'] = [$compiler->compileString('{{ $x }}'), $compiler->getCompiledPath($path)];
+            });
+        });
+
+        $this->assertSame('<?php echo mail($x); ?>', $seen['mail'][0]);
+        $this->assertSame('<?php echo other($x); ?>', $seen['nested']);
+        $this->assertSame('<?php echo mail($x); ?>', $seen['mail again']);
+        $this->assertSame(['<?php echo e($x); ?>', $compiler->getCompiledPath($path)], $seen['page']);
+        $this->assertSame('<?php echo e($x); ?>', $compiler->compileString('{{ $x }}'));
+        $this->assertSame('', $compiler->compileString(null));
+
+        // Laravel 12.70 and later keep the views of a mail in their own files.
+        if (method_exists(BladeCompiler::class, 'getCompiledPath') && (new ReflectionMethod(BladeCompiler::class, 'getCompiledPath'))->class === BladeCompiler::class) {
+            $this->assertNotSame($seen['page'][1], $seen['mail'][1]);
+        }
+    }
+
     public function test_a_failed_compile_does_not_block_the_next_one(): void
     {
         $compiler = $this->applicationWithViews()->make('blade.compiler');
@@ -324,7 +419,7 @@ class CoroutineBladeCompilerTest extends TestCase
         Facade::clearResolvedInstances();
         $cached->setValue(null, false);
         Component::flushCache();
-        ComponentViewFactory::install($base);
+        ComponentViewFactory::set();
         Runtime::enableCoroutine(SWOOLE_HOOK_ALL);
 
         try {

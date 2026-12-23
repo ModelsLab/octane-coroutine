@@ -3,7 +3,6 @@
 namespace Laravel\Octane\Swoole\Coroutine;
 
 use Illuminate\Container\Container;
-use Illuminate\Contracts\Foundation\Application;
 use Illuminate\Contracts\View\Factory;
 use Illuminate\Support\Traits\ForwardsCalls;
 use Illuminate\View\Component;
@@ -24,18 +23,9 @@ class ComponentViewFactory implements Factory
 
     /**
      * Use this factory in the worker. The framework empties the static property
-     * each time a request ends, so it is set again right after, and also when a
-     * request creates its own view factory: the framework's callback can run last.
+     * each time a request ends, so it is set again after that, and when a request
+     * creates its own view factory.
      */
-    public static function install(Application $app): void
-    {
-        self::set();
-
-        $app->terminating(static function (): void {
-            self::set();
-        });
-    }
-
     public static function set(): void
     {
         static $property = null;

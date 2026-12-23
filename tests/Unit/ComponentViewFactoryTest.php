@@ -16,6 +16,7 @@ use Laravel\Octane\Swoole\Coroutine\CoroutineBladeCompiler;
 use Laravel\Octane\Swoole\Coroutine\RequestScope;
 use Swoole\Coroutine;
 use PHPUnit\Framework\TestCase;
+use ReflectionProperty;
 
 class ComponentViewFactoryTest extends TestCase
 {
@@ -60,7 +61,8 @@ class ComponentViewFactoryTest extends TestCase
         $base = $this->application();
 
         // What the framework runs at the end of each request: it empties the static.
-        $base->terminate();
+        Container::getInstance()->terminate();
+        $this->assertInstanceOf(ComponentViewFactory::class, (new ReflectionProperty(Component::class, 'factory'))->getValue());
 
         $this->assertSame(
             ['alice' => 'user=alice', 'bob' => 'user=bob'],
@@ -130,7 +132,7 @@ class ComponentViewFactoryTest extends TestCase
         $app->make('view');
 
         Container::setInstance(new CoroutineApplication($app));
-        ComponentViewFactory::install($app);
+        ComponentViewFactory::set();
 
         return $app;
     }
