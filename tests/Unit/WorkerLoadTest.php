@@ -29,7 +29,7 @@ class WorkerLoadTest extends TestCase
 
         $this->assertCount(1, $load->lines);
         $this->assertStringContainsString('Worker #3 responds late', $load->lines[0]);
-        $this->assertStringContainsString('blocked for 800 ms (limit 500 ms, CPU 95%', $load->lines[0]);
+        $this->assertStringContainsString('blocked for at least 800 ms (limit 500 ms, CPU 95%', $load->lines[0]);
         $this->assertStringContainsString('Open requests: 1, ended in that time: 2', $load->lines[0]);
         $this->assertStringContainsString('Possible cause: GET reset/{token} (1050 ms).', $load->lines[0]);
         $this->assertStringNotContainsString('secret-token', $load->lines[0]);

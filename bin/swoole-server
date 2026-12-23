@@ -8,6 +8,7 @@ use Laravel\Octane\Swoole\Handlers\OnServerStart;
 use Laravel\Octane\Swoole\Handlers\OnWorkerExit;
 use Laravel\Octane\Swoole\Handlers\OnWorkerStart;
 use Laravel\Octane\Swoole\Handlers\OnWorkerStop;
+use Laravel\Octane\Swoole\OpenRequests;
 use Laravel\Octane\Swoole\ServerStateFile;
 use Laravel\Octane\Swoole\SwooleExtension;
 use Laravel\Octane\Swoole\Timeouts\RequestDeadlines;
@@ -45,6 +46,10 @@ $serverState = json_decode(file_get_contents(
 $server = require __DIR__.'/createSwooleServer.php';
 
 $timerTable = require __DIR__.'/createSwooleTimerTable.php';
+
+require_once __DIR__.'/../src/Swoole/OpenRequests.php';
+
+$openRequests = OpenRequests::create();
 
 /*
 |--------------------------------------------------------------------------
@@ -103,7 +108,9 @@ $workerState->timerTable = $timerTable;
 $workerState->tables = require __DIR__.'/createSwooleTables.php';
 
 $server->on('workerstart', fn (Server $server, $workerId) =>
-    (function (string $basePath) use ($server, $workerId, $serverState, $workerState) {
+    (function (string $basePath) use ($server, $workerId, $serverState, $workerState, $openRequests) {
+        $openRequests->forgetEndedWorkers();
+
         $handler = new OnWorkerStart(
             new SwooleExtension,
             $basePath,
@@ -126,7 +133,9 @@ $server->on('workerstart', fn (Server $server, $workerId) =>
 |
 */
 
-$server->on('request', function ($request, $response) use ($server, $workerState, $serverState) {
+$server->on('request', function ($request, $response) use ($server, $workerState, $serverState, $openRequests) {
+    $openRequests->started();
+
     // Store request start time in coroutine context for per-request metrics.
     $requestStartTime = microtime(true);
 
@@ -169,6 +178,10 @@ $server->on('request', function ($request, $response) use ($server, $workerState
     $workerState->load->start($cid);
 
     try {
+        if ($openRequests->stopping()) {
+            $response->header('Connection', 'close');
+        }
+
         $worker->handle(...$worker->getClient()->marshalRequest(new RequestContext([
             'swooleRequest' => $request,
             'swooleResponse' => $response,
@@ -209,6 +222,13 @@ $server->on('request', function ($request, $response) use ($server, $workerState
 
         Monitor::unregisterRequestCoroutine($cid);
 
+        // The header alone leaves it to the client. The response goes out first.
+        if ($openRequests->stopping()) {
+            $server->close($request->fd);
+        }
+
+        $openRequests->finished();
+
         // Ensure coroutine context is cleared (Swoole does this automatically, but explicit is safe)
         Context::clear();
     }
@@ -247,6 +267,7 @@ $server->on('finish', fn (Server $server, int $taskId, $result) => $result);
 */
 
 $server->on('beforeshutdown', fn (Server $server) => (new OnBeforeShutdown(
+    $openRequests,
     (float) ($server->setting['max_wait_time'] ?? 60)
 ))($server));
 

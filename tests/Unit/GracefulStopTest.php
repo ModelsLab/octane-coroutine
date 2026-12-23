@@ -5,8 +5,10 @@ namespace Tests\Unit;
 use Laravel\Octane\Swoole\Coroutine\Monitor;
 use Laravel\Octane\Swoole\Handlers\OnBeforeShutdown;
 use Laravel\Octane\Swoole\Handlers\OnWorkerExit;
+use Laravel\Octane\Swoole\OpenRequests;
 use PHPUnit\Framework\TestCase;
 use Swoole\Coroutine;
+use Swoole\Runtime;
 use Swoole\Timer;
 
 class GracefulStopTest extends TestCase
@@ -61,7 +63,7 @@ class GracefulStopTest extends TestCase
 
         Coroutine\run(function () use ($server) {
             Timer::tick(5000, fn () => null);
-            (new OnBeforeShutdown(30))($server);
+            (new OnBeforeShutdown(OpenRequests::create(), 30))($server);
         });
 
         $this->assertSame([], $server->open, 'one quiet check is not enough: a request can follow on the same connection');
@@ -75,7 +77,7 @@ class GracefulStopTest extends TestCase
         $previous = ini_set('error_log', $log);
 
         try {
-            Coroutine\run(fn () => (new OnBeforeShutdown(0.35))($server));
+            Coroutine\run(fn () => (new OnBeforeShutdown(OpenRequests::create(), 0.35))($server));
             $this->assertStringContainsString('stops with 1 open requests', file_get_contents($log));
         } finally {
             ini_set('error_log', (string) $previous);
@@ -83,6 +85,44 @@ class GracefulStopTest extends TestCase
         }
 
         $this->assertGreaterThan(90, count($server->open));
+    }
+
+    public function test_it_counts_open_requests_of_every_living_worker_only(): void
+    {
+        if (! extension_loaded('pcntl')) {
+            $this->markTestSkipped('pcntl is required.');
+        }
+
+        $previousHooks = Runtime::getHookFlags();
+        Runtime::setHookFlags(0);
+        $openRequests = OpenRequests::create();
+        [$here, $there] = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, 0);
+
+        try {
+            if (($worker = pcntl_fork()) === 0) {
+                $openRequests->started();
+                $openRequests->started();
+                $openRequests->finished();
+                fwrite($there, 'x');
+                fread($there, 1);
+                posix_kill(posix_getpid(), SIGKILL);
+            }
+
+            $openRequests->started();
+            fread($here, 1);
+            $this->assertSame(2, $openRequests->total());
+
+            // It ends with an open request, as after a crash.
+            fwrite($here, 'x');
+            pcntl_waitpid($worker, $status);
+            $this->assertSame(1, $openRequests->total());
+
+            $openRequests->forgetEndedWorkers();
+            $openRequests->finished();
+            $this->assertSame(0, $openRequests->total());
+        } finally {
+            Runtime::setHookFlags($previousHooks);
+        }
     }
 }
 

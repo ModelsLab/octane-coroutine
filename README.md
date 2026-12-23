@@ -460,7 +460,7 @@ event loop is blocked for 500 ms or more, the worker logs a line like this one,
 at most once a minute:
 
 ```
-⚠️ Worker #3 responds late: its event loop was blocked for 812 ms (limit 500 ms, CPU 97% in that time). Open requests: 14, ended in that time: 2. Possible cause: GET reports/{report} (1065 ms). Late checks since the last report: 6, worst 812 ms.
+⚠️ Worker #3 responds late: its event loop was blocked for at least 812 ms (limit 500 ms, CPU 97% in that time). Open requests: 14, ended in that time: 2. Possible cause: GET reports/{report} (1065 ms). Late checks since the last report: 6, worst 812 ms.
 ```
 
 - **High CPU and one route:** make that route cheaper or move the work to a queue.
@@ -478,9 +478,10 @@ config, or release connections before slow external calls.
 ### Stopping and Recycling
 
 On SIGTERM the server stops taking new connections, lets the open requests
-finish (at most `max_wait_time`, 60 seconds), and then ends. Give the container
-a stop grace period that is longer than your slowest normal request; Docker's
-default is 10 seconds. A worker that reaches `--max-requests` leaves as soon as
+finish (at most `max_wait_time`, 60 seconds), and then ends. Responses sent in
+that time close their connection. `octane:stop` waits 30 seconds and then ends
+the server by force. Give the container a stop grace period that is longer than
+your slowest normal request; Docker's default is 10 seconds. A worker that reaches `--max-requests` leaves as soon as
 its last request is done.
 
 ### Performance Metrics

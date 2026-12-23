@@ -14,7 +14,8 @@ use Throwable;
  * long calculation, a driver without a coroutine hook) stops every other request
  * of that worker, and nothing else in the server shows it: the slow requests
  * look slow for no reason. This measures how late a short timer fires while
- * requests are open, and logs what ran in that time.
+ * requests are open, and logs what ran in that time. The block can start up to
+ * one check interval before the timer is due, so the real time is a little longer.
  */
 class WorkerLoad
 {
@@ -143,7 +144,7 @@ class WorkerLoad
         $candidates = $this->candidates($delay);
 
         $this->write(sprintf(
-            '⚠️ Worker #%d responds late: its event loop was blocked for %d ms (limit %d ms, CPU %d%% in that time). '
+            '⚠️ Worker #%d responds late: its event loop was blocked for at least %d ms (limit %d ms, CPU %d%% in that time). '
             .'Open requests: %d, ended in that time: %d. %s. Late checks since the last report: %d, worst %d ms.',
             $this->workerId,
             round($delay * 1000),

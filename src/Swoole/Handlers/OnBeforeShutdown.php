@@ -2,6 +2,7 @@
 
 namespace Laravel\Octane\Swoole\Handlers;
 
+use Laravel\Octane\Swoole\OpenRequests;
 use Swoole\Timer;
 
 /**
@@ -18,7 +19,10 @@ class OnBeforeShutdown
 
     protected const QUIET_CHECKS = 2;
 
-    public function __construct(protected float $maxWaitSeconds = 60) {}
+    public function __construct(
+        protected OpenRequests $openRequests,
+        protected float $maxWaitSeconds = 60,
+    ) {}
 
     /**
      * Handle the "beforeshutdown" Swoole event.
@@ -30,8 +34,14 @@ class OnBeforeShutdown
         $deadline = microtime(true) + $this->maxWaitSeconds;
         $quiet = 0;
 
+        // From now on each response closes its connection. Clients with a
+        // keep-alive connection could otherwise send requests without an end.
+        $this->openRequests->stop();
+
         Timer::tick(self::CHECK_INTERVAL_MS, function () use ($server, $deadline, &$quiet) {
-            $open = (int) ($server->stats()['concurrency'] ?? 0);
+            // Swoole also counts a request that no worker has started yet, and
+            // the table the ones of workers that already retire.
+            $open = max((int) ($server->stats()['concurrency'] ?? 0), $this->openRequests->total());
             $quiet = $open > 0 ? 0 : $quiet + 1;
 
             if ($quiet < self::QUIET_CHECKS && microtime(true) < $deadline) {

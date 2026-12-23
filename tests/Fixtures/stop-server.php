@@ -10,6 +10,7 @@
 use Laravel\Octane\Swoole\Coroutine\Monitor;
 use Laravel\Octane\Swoole\Handlers\OnBeforeShutdown;
 use Laravel\Octane\Swoole\Handlers\OnWorkerExit;
+use Laravel\Octane\Swoole\OpenRequests;
 use Swoole\Coroutine;
 use Swoole\Http\Server;
 use Swoole\Timer;
@@ -17,6 +18,11 @@ use Swoole\Timer;
 require __DIR__.'/../../vendor/autoload.php';
 
 [, $port, $stateFile] = $argv;
+
+// Its own process group, as under a process manager.
+posix_setsid();
+
+$openRequests = OpenRequests::create();
 
 $server = new Server('127.0.0.1', (int) $port, SWOOLE_PROCESS);
 $server->set([
@@ -38,13 +44,21 @@ $server->on('start', function (Server $server) use ($stateFile) {
     ]));
 });
 $server->on('workerstart', fn (Server $server) => $server->taskworker ? null : Timer::tick(1000, fn () => null));
-$server->on('beforeshutdown', fn (Server $server) => (new OnBeforeShutdown(30))($server));
+$server->on('beforeshutdown', fn (Server $server) => (new OnBeforeShutdown($openRequests, 30))($server));
 $server->on('workerexit', fn () => (new OnWorkerExit)());
 $server->on('task', fn () => null);
-$server->on('request', function ($request, $response) {
+$server->on('request', function ($request, $response) use ($server, $openRequests) {
+    $openRequests->started();
     Monitor::registerRequestCoroutine($cid = Coroutine::getCid());
     Coroutine::sleep((float) ($request->get['wait'] ?? 0.001));
-    $response->end('done');
+    if ($openRequests->stopping()) {
+        $response->header('Connection', 'close');
+    }
+    $response->end(str_repeat('x', (int) ($request->get['bytes'] ?? 0)).'done');
     Monitor::unregisterRequestCoroutine($cid);
+    if ($openRequests->stopping()) {
+        $server->close($request->fd);
+    }
+    $openRequests->finished();
 });
 $server->start();
