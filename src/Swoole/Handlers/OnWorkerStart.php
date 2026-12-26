@@ -9,6 +9,7 @@ use Laravel\Octane\Stream;
 use Laravel\Octane\Swoole\Coroutine\ComponentViewFactory;
 use Laravel\Octane\Swoole\Coroutine\Context;
 use Laravel\Octane\Swoole\Coroutine\CoordinatorManager;
+use Laravel\Octane\Swoole\Coroutine\CoroutineGuzzleTaskQueue;
 use Laravel\Octane\Swoole\Coroutine\FacadeCache;
 use Laravel\Octane\Swoole\Coroutine\ModelEventDispatcher;
 use Laravel\Octane\Swoole\Coroutine\MutedModelEventDispatcher;
@@ -52,6 +53,10 @@ class OnWorkerStart
         
         // Enable coroutine hooks to make blocking functions (sleep, file_get_contents, etc.) coroutine-safe
         \Swoole\Runtime::enableCoroutine(SWOOLE_HOOK_ALL);
+
+        // Isolate GuzzleHttp\Promise\Utils::queue() per coroutine so concurrent
+        // Guzzle / AWS SDK / Flysystem calls cannot drain each other's promise queue.
+        CoroutineGuzzleTaskQueue::install();
         
         if ($this->shouldClearOpcodeCache()) {
             $this->clearOpcodeCache();
